@@ -1,9 +1,12 @@
-﻿name: build
+name: build
 
 on:
   push:
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   tests:
@@ -68,6 +71,14 @@ jobs:
           ec=$?
           tail -n 200 build.log || true
           exit $ec
+      - name: Publish NRO to nro-build branch
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          mkdir /tmp/pub && cp allnrostore.nro /tmp/pub/
+          cd /tmp/pub && git init -q && git checkout -q -b nro-build
+          git add allnrostore.nro
+          git -c user.name=ci -c user.email=ci@local commit -qm "build ${GITHUB_SHA}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}.git" nro-build
       - name: Build USB MTP test NRO
         run: |
           export DEVKITPRO=/opt/devkitpro

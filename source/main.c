@@ -286,7 +286,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "4.0.3"
+#define APP_VERSION "4.0.3-catfix2"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -2961,6 +2961,8 @@ static bool readme_for(HbPackage* package) {
 
 static void draw_shop_content(Ui* ui);
 static bool catalog_sync_active(void);
+static unsigned long long catalog_sync_elapsed_s(void);
+static const char* catalog_sync_error(void);
 static volatile bool g_state_scan_running;
 static Thread g_state_scan_thread;
 
@@ -3927,11 +3929,22 @@ static void draw_shop_content(Ui* ui) {
                 ui_rect_rounded(ui, px - 4, py - 4, 8, 8, 4, RGBA8(112, 140, 255, alpha));
             }
             ui_text(ui, cx - 54, cy + 44, "Loading catalog...", 16, COLOR_TEXT);
+            char stage[192];
+            char line[256];
+            http_get_stage(stage, sizeof(stage));
+            const unsigned long long secs = catalog_sync_elapsed_s();
+            snprintf(line, sizeof(line), "%s  (%llus)", stage[0] ? stage : "Starting",
+                     (unsigned long long)secs);
+            ui_text_truncated(ui, CONTENT_X + 24, cy + 76, line, 14, COLOR_MUTED,
+                              CONTENT_VIEW_WIDTH - 48);
         } else {
             ui_text(ui, CONTENT_X + 24, 156, "Nothing here yet", 26, COLOR_TEXT);
             ui_text(ui, CONTENT_X + 24, 198,
                     "Press R to update all, or ZR for repo actions.", 16, COLOR_MUTED);
             ui_text(ui, CONTENT_X + 24, 226, REPOS_PATH, 13, COLOR_ACCENT);
+            if (catalog_sync_error()[0])
+                ui_text_truncated(ui, CONTENT_X + 24, 256, catalog_sync_error(), 14, COLOR_RED,
+                                  CONTENT_VIEW_WIDTH - 48);
             touch_add(CONTENT_X + 24, 144, 700, 110, TCH_FOOTER_SYNC, 0);
         }
     } else if (!selected) {
@@ -7217,25 +7230,56 @@ typedef struct {
     char caches[HBPKG_MAX_REPOS][640];
     bool enabled[HBPKG_MAX_REPOS];
     char error[256];
+    u64 started_tick;
 } CatalogSync;
 
 static CatalogSync g_catalog_sync;
 
 static bool catalog_sync_active(void) { return g_catalog_sync.running && !g_catalog_sync.done; }
+static unsigned long long catalog_sync_elapsed_s(void) {
+    return g_catalog_sync.started_tick
+               ? armTicksToNs(armGetSystemTick() - g_catalog_sync.started_tick) / 1000000000ULL
+               : 0;
+}
+static const char* catalog_sync_error(void) { return g_catalog_sync.error; }
+
+#define SYNC_LOG_PATH BREWSTORE_ROOT "/sync.log"
+
+static void sync_log(const CatalogSync* sync, const char* format, ...) {
+    FILE* file = fopen(SYNC_LOG_PATH, "a");
+    if (!file)
+        return;
+    const u64 ms = armTicksToNs(armGetSystemTick() - sync->started_tick) / 1000000ULL;
+    fprintf(file, "[%6llu ms] ", (unsigned long long)ms);
+    va_list args;
+    va_start(args, format);
+    vfprintf(file, format, args);
+    va_end(args);
+    fputc('\n', file);
+    fclose(file);
+}
 
 static void catalog_sync_worker(void* user) {
     CatalogSync* sync = user;
     int result = 0;
+    sync_log(sync, "sync start (%s), %d repo(s)", APP_VERSION, sync->count);
     for (int i = 0; i < sync->count; i++) {
         if (!sync->enabled[i])
             continue;
         bool corrupt = false;
+        sync_log(sync, "fetch %s -> %s", sync->urls[i], sync->caches[i]);
         if (fill_cache(sync->urls[i], sync->caches[i], true,
                        sync->error, sizeof(sync->error), &corrupt) != 0) {
+            sync_log(sync, "FAIL: %s", sync->error);
             result = -1;
             break;
         }
+        if (sync->error[0])
+            sync_log(sync, "download failed, kept old cache: %s", sync->error);
+        else
+            sync_log(sync, "ok");
     }
+    sync_log(sync, "sync end result=%d", result);
     sync->result = result;
     /* Leave `running` set: catalog_sync_finish() needs running && done to
      * join the thread and apply the new catalog on the UI thread. */
@@ -7260,9 +7304,28 @@ static bool catalog_sync_start(void) {
     g_catalog_sync.count = count;
     g_catalog_sync.result = -1;
     g_catalog_sync.error[0] = '\0';
+    g_catalog_sync.started_tick = armGetSystemTick();
     if (!count || !g_network_ready) {
+        sync_log(&g_catalog_sync, "sync skipped: repos=%d network_ready=%d", count,
+                 (int)g_network_ready);
         g_catalog_sync.done = true;
         return false;
+    }
+    {
+        NifmInternetConnectionType type = 0;
+        u32 strength = 0;
+        NifmInternetConnectionStatus status = 0;
+        const Result nrc = nifmGetInternetConnectionStatus(&type, &strength, &status);
+        sync_log(&g_catalog_sync, "nifm rc=0x%x type=%d strength=%u status=%d", nrc,
+                 (int)type, strength, (int)status);
+        if (R_FAILED(nrc) || status != NifmInternetConnectionStatus_Connected) {
+            snprintf(g_catalog_sync.error, sizeof(g_catalog_sync.error),
+                     "Switch is not connected to the internet (nifm 0x%x, status %d)",
+                     nrc, (int)status);
+            set_status("Catalog sync skipped: no internet connection.");
+            g_catalog_sync.done = true;
+            return false;
+        }
     }
     g_catalog_sync.done = false;
     g_catalog_sync.running = true;
@@ -8655,6 +8718,19 @@ int main(int argc, char** argv) {
             }
             memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
             continue;
+        }
+
+        /* The screen is event-driven; keep the empty-catalog spinner and its
+         * network stage text moving while the background sync runs. */
+        {
+            static u64 last_sync_draw;
+            if (!g_manifest.count && catalog_sync_active() && !g_settings_screen &&
+                !g_repo_manager && !g_log_screen && !g_versions_screen && !g_context_menu &&
+                g_confirm_action == CONFIRM_NONE &&
+                armTicksToNs(now_tick - last_sync_draw) > 250000000ULL) {
+                last_sync_draw = now_tick;
+                draw_shop(&ui);
+            }
         }
 
         /* Icon targets are published from draw_shop_content(); the worker

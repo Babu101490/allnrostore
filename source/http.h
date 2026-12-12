@@ -37,3 +37,5 @@ int http_github_archive_url(const char* url, const char* branch,
 
 /// Short result text for user-facing errors.
 const char* http_result_text(int result);
+/// Last network step the downloader reached (for on-screen diagnostics).
+void http_get_stage(char* out, size_t out_size);

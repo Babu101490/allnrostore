@@ -63,6 +63,21 @@ static char g_proxy_prefix[256];
 static unsigned char g_reader_buffer[HTTP_BUFFER_SIZE];
 static Mutex g_download_lock;
 static bool g_download_lock_ready;
+static char g_http_stage[192];
+
+static void http_set_stage(const char* format, ...) {
+    char text[192];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    memcpy(g_http_stage, text, sizeof(text));
+}
+
+void http_get_stage(char* out, size_t out_size) {
+    if (out_size)
+        snprintf(out, out_size, "%s", g_http_stage);
+}
 
 static void set_error(char* err, size_t err_size, const char* format, ...) {
     if (!err || !err_size)
@@ -164,6 +179,7 @@ static int connect_tcp(const char* host, int port, char* err, size_t err_size) {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* addresses = NULL;
+    http_set_stage("DNS lookup: %s", host);
     const int lookup = getaddrinfo(host, service, &hints, &addresses);
     if (lookup != 0) {
         set_error(err, err_size, "DNS failed for %s: %s", host, gai_strerror(lookup));
@@ -189,7 +205,27 @@ static int connect_tcp(const char* host, int port, char* err, size_t err_size) {
         int socket_buffer = 512 * 1024;
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &socket_buffer, sizeof(socket_buffer));
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &socket_buffer, sizeof(socket_buffer));
-        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
+        http_set_stage("Connecting: %s (%s)", host, last_ip);
+        const int flags = fcntl(fd, F_GETFL, 0);
+        const bool nonblocking = flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+        int rc = connect(fd, address->ai_addr, address->ai_addrlen);
+        if (rc != 0 && nonblocking && (errno == EINPROGRESS || errno == EAGAIN)) {
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
+            const int ready = poll(&pfd, 1, HTTP_CONNECT_TIMEOUT_MS);
+            if (ready == 1) {
+                int so_error = 0;
+                socklen_t len = sizeof(so_error);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) == 0 && so_error == 0)
+                    rc = 0;
+                else
+                    errno = so_error ? so_error : ECONNREFUSED;
+            } else {
+                errno = ready == 0 ? ETIMEDOUT : errno;
+            }
+        }
+        if (rc == 0) {
+            if (nonblocking)
+                fcntl(fd, F_SETFL, flags);
             result = fd;
             break;
         }
@@ -268,6 +304,7 @@ static int tls_open(Tls* tls, const char* host, int port, char* err, size_t err_
         tls_close(tls);
         return -1;
     }
+    http_set_stage("TLS handshake: %s", host);
     rc = sslConnectionDoHandshake(&tls->connection, NULL, NULL, NULL, 0);
     if (R_FAILED(rc)) {
         set_error(err, err_size, "TLS handshake failed 0x%x", rc);
@@ -572,6 +609,7 @@ static int download_once(const char* url, const char* dest, char sha256_hex[65],
         return -1;
     }
 
+    http_set_stage("Waiting for reply: %s", parsed.host);
     Reader reader = { .connection = &tls.connection, .buffer = g_reader_buffer };
     Response response;
     if (read_response_headers(&reader, &response, err, err_size) != 0) {
@@ -615,6 +653,7 @@ static int download_once(const char* url, const char* dest, char sha256_hex[65],
         return -1;
     }
     setvbuf(file, NULL, _IOFBF, 128 * 1024);
+    http_set_stage("Downloading: %s", parsed.host);
     Sha256Context sha;
     sha256ContextCreate(&sha);
     if (copy_body(&reader, &response, file, &sha, progress, user, cancel, cancel_user,

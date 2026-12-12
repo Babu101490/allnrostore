@@ -7221,7 +7221,7 @@ typedef struct {
 
 static CatalogSync g_catalog_sync;
 
-static bool catalog_sync_active(void) { return g_catalog_sync.running; }
+static bool catalog_sync_active(void) { return g_catalog_sync.running && !g_catalog_sync.done; }
 
 static void catalog_sync_worker(void* user) {
     CatalogSync* sync = user;
@@ -7237,8 +7237,9 @@ static void catalog_sync_worker(void* user) {
         }
     }
     sync->result = result;
+    /* Leave `running` set: catalog_sync_finish() needs running && done to
+     * join the thread and apply the new catalog on the UI thread. */
     sync->done = true;
-    sync->running = false;
 }
 
 static bool catalog_sync_start(void) {

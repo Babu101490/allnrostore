@@ -283,7 +283,7 @@ static bool g_log_screen;
 static int g_log_scroll;
 
 #ifndef APP_VERSION
-#define APP_VERSION "4.0.3-catfix2"
+#define APP_VERSION "4.0.3"
 #endif
 #define SELF_UPDATE_REPO "https://github.com/theeteempire/allnrostore"
 #define LEGACY_SELF_UPDATE_REPO "https://github.com/theeteempire/sw2store"
@@ -7609,6 +7609,10 @@ static bool is_legacy_default_repository(const char* url) {
         "raw.githubusercontent.com/HerXayah/brewstore-repo/refs/heads/main/packages.json",
         "github.com/HerXayah/brewstore-repo/raw/main/packages.json",
         "github.com/HerXayah/brewstore-repo/raw/master/packages.json",
+        "raw.githubusercontent.com/HerXayah/brewstore-repo/main/catalog.json",
+        "raw.githubusercontent.com/HerXayah/brewstore-repo/master/catalog.json",
+        "raw.githubusercontent.com/HerXayah/brewstore-repo/refs/heads/main/catalog.json",
+        "raw.githubusercontent.com/theeteempire/sw2store-catalog/refs/heads/main/catalog.json",
         "raw.githubusercontent.com/theeteempire/sw2store-catalog/main/catalog.json",
         "raw.githubusercontent.com/theeteempire/sw2store-catalog/master/catalog.json",
     };

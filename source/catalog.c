@@ -441,8 +441,28 @@ int catalog_load(const char* path, HbPackageList* out, CatalogStats* stats,
 
     char identity_a[1024];
     char identity_b[1024];
+    char pkg_url_key[1024];
+    char pkg_dl_key[1024];
     char path_a[512];
     char path_b[512];
+    /* Identity keys are memoized per accepted package: with hundreds of
+     * entries the pairwise dedupe below previously recomputed the same
+     * normalized keys (and the current package keys) for every pair. */
+    const int entry_count = tokens[packages].size;
+    char (*url_keys)[1024] = calloc((size_t)entry_count, sizeof(*url_keys));
+    char (*dl_keys)[1024] = calloc((size_t)entry_count, sizeof(*dl_keys));
+    char (*path_keys)[512] = calloc((size_t)entry_count, sizeof(*path_keys));
+    unsigned char* key_flags = calloc((size_t)entry_count, sizeof(*key_flags));
+    if (!url_keys || !dl_keys || !path_keys || !key_flags) {
+        free(url_keys);
+        free(dl_keys);
+        free(path_keys);
+        free(key_flags);
+        url_keys = NULL;
+        dl_keys = NULL;
+        path_keys = NULL;
+        key_flags = NULL;
+    }
     int pos = packages + 1;
     for (int index = 0; index < tokens[packages].size; index++) {
         const int object = pos;
@@ -460,22 +480,45 @@ int catalog_load(const char* path, HbPackageList* out, CatalogStats* stats,
         }
         bool duplicate = false;
         package_install_path(&pkg, path_a, sizeof(path_a));
+        identity_key(pkg.url, pkg.variant, pkg_url_key, sizeof(pkg_url_key));
+        identity_key(pkg.download_url, pkg.variant, pkg_dl_key, sizeof(pkg_dl_key));
         for (int i = 0; i < out->count; i++) {
             const HbPackage* other = &out->items[i];
             if (strcasecmp(other->name, pkg.name) == 0 ||
                 strcasecmp(other->title, pkg.title) == 0)
                 { duplicate = true; break; }
-            identity_key(other->url, other->variant, identity_a, sizeof(identity_a));
-            identity_key(pkg.url, pkg.variant, identity_b, sizeof(identity_b));
-            if (strcasecmp(identity_a, identity_b) == 0)
+            const char* other_url_key;
+            if (url_keys) {
+                if (!(key_flags[i] & 1)) {
+                    identity_key(other->url, other->variant, url_keys[i], sizeof(url_keys[i]));
+                    key_flags[i] |= 1;
+                }
+                other_url_key = url_keys[i];
+            } else {
+                identity_key(other->url, other->variant, identity_a, sizeof(identity_a));
+                other_url_key = identity_a;
+            }
+            if (strcasecmp(other_url_key, pkg_url_key) == 0)
                 { duplicate = true; break; }
-            identity_key(other->download_url, other->variant, identity_a, sizeof(identity_a));
-            identity_key(pkg.download_url, pkg.variant, identity_b, sizeof(identity_b));
-            if (other->download_url[0] && strcasecmp(identity_a, identity_b) == 0)
-                { duplicate = true; break; }
-            identity_key(other->sha256, other->variant, identity_a, sizeof(identity_a));
-            identity_key(pkg.sha256, pkg.variant, identity_b, sizeof(identity_b));
-            if (strcasecmp(identity_a, identity_b) == 0)
+            if (other->download_url[0]) {
+                const char* other_dl_key;
+                if (dl_keys) {
+                    if (!(key_flags[i] & 2)) {
+                        identity_key(other->download_url, other->variant, dl_keys[i], sizeof(dl_keys[i]));
+                        key_flags[i] |= 2;
+                    }
+                    other_dl_key = dl_keys[i];
+                } else {
+                    identity_key(other->download_url, other->variant, identity_a, sizeof(identity_a));
+                    other_dl_key = identity_a;
+                }
+                if (strcasecmp(other_dl_key, pkg_dl_key) == 0)
+                    { duplicate = true; break; }
+            }
+            /* Validated SHAs are 64 lowercase hex chars, so the identity key
+             * ("sha|variant") compares equal iff sha and variant both match. */
+            if (strcasecmp(other->sha256, pkg.sha256) == 0 &&
+                strcasecmp(other->variant, pkg.variant) == 0)
                 { duplicate = true; break; }
             if (other->archive_sha256[0] && pkg.archive_sha256[0]) {
                 identity_key(other->archive_sha256, other->variant, identity_a,
@@ -485,8 +528,18 @@ int catalog_load(const char* path, HbPackageList* out, CatalogStats* stats,
                 if (strcasecmp(identity_a, identity_b) == 0)
                     { duplicate = true; break; }
             }
-            package_install_path(other, path_b, sizeof(path_b));
-            if (path_a[0] && strcasecmp(path_a, path_b) == 0)
+            const char* other_path;
+            if (path_keys) {
+                if (!(key_flags[i] & 4)) {
+                    package_install_path(other, path_keys[i], sizeof(path_keys[i]));
+                    key_flags[i] |= 4;
+                }
+                other_path = path_keys[i];
+            } else {
+                package_install_path(other, path_b, sizeof(path_b));
+                other_path = path_b;
+            }
+            if (path_a[0] && strcasecmp(other_path, path_a) == 0)
                 { duplicate = true; break; }
         }
         if (duplicate || hb_list_push(out, &pkg) != 0) {
@@ -495,6 +548,10 @@ int catalog_load(const char* path, HbPackageList* out, CatalogStats* stats,
         }
         if (stats) stats->packages++;
     }
+    free(url_keys);
+    free(dl_keys);
+    free(path_keys);
+    free(key_flags);
     free(tokens);
     free(text);
     return 0;

@@ -238,6 +238,9 @@ static int g_sort;
 static bool g_sort_reverse;
 static bool g_context_menu;
 static int g_context_selected;
+static bool g_sort_picker;
+static int g_sort_picker_selected;
+static void save_nav_state_now(void);
 static PadState* g_pad;
 static bool g_return_to_repos;
 static bool g_batch_active;
@@ -315,6 +318,11 @@ static void mark_self_update_prompt_seen(const char* version) {
 
 static char g_self_update_sha[65];
 static bool g_self_update_available;
+static unsigned long long g_su_received;
+static unsigned long long g_su_total;
+static u64 g_su_start_tick;
+static u64 g_su_last_draw_tick;
+static int g_su_last_percent;
 static bool g_quit;
 static bool g_ignore_b;
 static int g_repo_selected;
@@ -354,7 +362,7 @@ static u64 g_progress_gif_next_tick;
 /* Keep decoded icons for the whole catalog. Each entry is 96x96 RGBA, so a
  * few hundred icons still fit comfortably and pointers stay valid while the
  * background worker adds more. */
-#define ICON_MAX_CACHE 256
+#define ICON_MAX_CACHE 768
 #define ICON_SNAPSHOT_MAX (LIST_VISIBLE_COUNT * 2 + 4)
 #define AUTO_SYNC_INTERVAL_MS (1u * 60u * 60u * 1000u) /* hourly */
 static CachedIcon g_icons[ICON_MAX_CACHE];
@@ -1650,6 +1658,27 @@ static unsigned long long package_timestamp(const HbPackage* package, bool insta
     const InstalledState* state = package_state(package);
     if (state && state->times_known)
         return installed ? state->installed_at : state->updated_at;
+    if (state) {
+        /* Resolve state times once and cache them: the comparator calls this
+         * O(n log n) times, so a state-file probe per comparison makes the
+         * Updated sort crawl when a package has no store state file. */
+        const int index = (int)(package - g_manifest.items);
+        if (index >= 0 && index < g_manifest.count) {
+            char version2[64];
+            char hash2[65];
+            char file2[512];
+            unsigned long long installed_at2 = 0;
+            unsigned long long updated_at2 = 0;
+            InstalledState* mut = &g_installed[index];
+            if (read_state(package, version2, sizeof(version2), hash2, sizeof(hash2),
+                           file2, sizeof(file2), &installed_at2, &updated_at2)) {
+                mut->installed_at = installed_at2;
+                mut->updated_at = updated_at2;
+            }
+            mut->times_known = true;
+            return installed ? mut->installed_at : mut->updated_at;
+        }
+    }
     char version[64];
     char hash[65];
     char file[512];
@@ -1703,6 +1732,19 @@ static const char* sort_name(void) {
     if (g_sort == SORT_DOWNLOADS)
         return g_sort_reverse ? "Downloads low-high" : "Downloads high-low";
     return g_sort_reverse ? "Updated newest" : "Updated oldest";
+}
+
+static int sort_option_index(void) {
+    return g_sort * 2 + (g_sort_reverse ? 1 : 0);
+}
+
+static const char* sort_option_label(int index) {
+    static const char* labels[] = {
+        "Name A-Z", "Name Z-A", "Author A-Z", "Author Z-A",
+        "Updated oldest", "Updated newest", "Category A-Z", "Category Z-A",
+        "Downloads high-low", "Downloads low-high"
+    };
+    return index >= 0 && index < 10 ? labels[index] : labels[0];
 }
 
 static void clamp_selection(void) {
@@ -4193,7 +4235,7 @@ static void draw_confirm(Ui* ui) {
             subtitle = "Update all";
             break;
         case CONFIRM_RESTART_SELF_UPDATE:
-            message = "All NRO Store was updated. Restart now to apply it?";
+            message = "Download successful. Restart now to apply the update?";
             subtitle = "Restart";
             break;
         default: break;
@@ -4339,6 +4381,76 @@ static void manual_self_update_check(void) {
     draw_settings(g_ui);
 }
 
+static void draw_self_update_progress(const char* state_text) {
+    Ui* ui = g_ui;
+    if (!ui)
+        return;
+    const u64 freq = armGetSystemTickFreq();
+    const u64 elapsed_ticks = g_su_start_tick ? svcGetSystemTick() - g_su_start_tick : 0;
+    const unsigned long long elapsed_ds = freq ? (unsigned long long)(elapsed_ticks * 10 / freq) : 0;
+    int percent = 0;
+    if (g_su_total > 0) {
+        percent = (int)(g_su_received * 100 / g_su_total);
+        if (percent > 100)
+            percent = 100;
+    }
+    ui_begin(ui);
+    ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
+    const int panel_w = 760;
+    const int panel_h = 330;
+    const int panel_x = (UI_WIDTH - panel_w) / 2;
+    const int panel_y = (UI_HEIGHT - panel_h) / 2;
+    ui_rect_rounded(ui, panel_x + 6, panel_y + 10, panel_w, panel_h, 24, RGBA8(0, 0, 0, 80));
+    ui_fill_gradient(ui, panel_x, panel_y, panel_w, panel_h, 24,
+                     RGBA8(32, 38, 66, 255), RGBA8(18, 22, 38, 255));
+    ui_rect_rounded_outline(ui, panel_x, panel_y, panel_w, panel_h, 24, 1, COLOR_OUTLINE);
+    const char* title = "Updating All NRO Store";
+    const int title_w = ui_text_width(ui, title, 24);
+    ui_text(ui, panel_x + (panel_w - title_w) / 2, panel_y + 30, title, 24, COLOR_TEXT);
+    char line[192];
+    snprintf(line, sizeof(line), "Version %s", g_self_update_version);
+    const int version_w = ui_text_width(ui, line, 15);
+    ui_text(ui, panel_x + (panel_w - version_w) / 2, panel_y + 72, line, 15, COLOR_MUTED);
+    const int bar_x = panel_x + 60;
+    const int bar_y = panel_y + 118;
+    const int bar_w = panel_w - 120;
+    const int bar_h = 26;
+    ui_rect_rounded(ui, bar_x, bar_y, bar_w, bar_h, 13, RGBA8(10, 12, 24, 255));
+    const int fill_w = g_su_total > 0 ? bar_w * percent / 100 : bar_w / 2;
+    if (fill_w > 0)
+        ui_rect_rounded(ui, bar_x, bar_y, fill_w, bar_h, 13, COLOR_ACCENT);
+    if (g_su_total > 0)
+        snprintf(line, sizeof(line), "%d%%   %.1f MB / %.1f MB", percent,
+                 (double)g_su_received / 1048576.0, (double)g_su_total / 1048576.0);
+    else
+        snprintf(line, sizeof(line), "%.1f MB downloaded", (double)g_su_received / 1048576.0);
+    const int info_w = ui_text_width(ui, line, 16);
+    ui_text(ui, panel_x + (panel_w - info_w) / 2, bar_y + 42, line, 16, COLOR_TEXT);
+    snprintf(line, sizeof(line), "Elapsed %llu.%llus", elapsed_ds / 10, elapsed_ds % 10);
+    const int elapsed_w = ui_text_width(ui, line, 14);
+    ui_text(ui, panel_x + (panel_w - elapsed_w) / 2, bar_y + 70, line, 14, COLOR_MUTED);
+    const int state_w = ui_text_width(ui, state_text, 17);
+    ui_text(ui, panel_x + (panel_w - state_w) / 2, panel_y + panel_h - 48, state_text, 17, COLOR_ACCENT);
+    ui_end(ui);
+}
+
+static void self_update_progress(unsigned long long received, unsigned long long total, void* user) {
+    (void)user;
+    g_su_received = received;
+    g_su_total = total;
+    const u64 now = svcGetSystemTick();
+    const u64 freq = armGetSystemTickFreq();
+    int percent = total > 0 ? (int)(received * 100 / total) : -1;
+    if (percent > 100)
+        percent = 100;
+    const bool due = freq != 0 && (now - g_su_last_draw_tick) * 10 >= freq;
+    if (!due && percent == g_su_last_percent)
+        return;
+    g_su_last_draw_tick = now;
+    g_su_last_percent = percent;
+    draw_self_update_progress("Downloading update...");
+}
+
 static void perform_self_update(void) {
     if (!g_self_update_available || !g_self_update_url[0]) {
         set_status("No app update available.");
@@ -4350,9 +4462,14 @@ static void perform_self_update(void) {
     snprintf(cache, sizeof(cache), CACHE_DIR "/allnrostore-update.nro");
     char err[256] = {0};
     char hash[65] = {0};
-    set_status("Downloading app update %s...", g_self_update_version);
-    draw_shop(g_ui);
-    if (http_download(g_self_update_url, cache, hash, err, sizeof(err)) != 0) {
+    g_su_received = 0;
+    g_su_total = 0;
+    g_su_last_percent = -1;
+    g_su_start_tick = svcGetSystemTick();
+    g_su_last_draw_tick = 0;
+    draw_self_update_progress("Downloading update...");
+    if (http_download_progress(g_self_update_url, cache, hash, err, sizeof(err),
+                               self_update_progress, NULL) != 0) {
         log_status_failure("self-update download", err);
         set_status("Update download failed: %s", err[0] ? err : "network error");
         draw_shop(g_ui);
@@ -4406,7 +4523,10 @@ static void perform_self_update(void) {
     }
     log_event("OK self-update installed %s sha=%s", g_self_update_version, written_hash);
     g_self_update_available = false;
-    set_status("All NRO Store updated to %s.", g_self_update_version);
+    if (g_su_total > 0)
+        g_su_received = g_su_total;
+    draw_self_update_progress("Download successful");
+    set_status("Download successful. All NRO Store updated to %s.", g_self_update_version);
     g_confirm_action = CONFIRM_RESTART_SELF_UPDATE;
     g_confirm_yes = true;
     draw_confirm(g_ui);
@@ -6493,6 +6613,42 @@ static void update_all_apps(PadState* pad) {
 static void draw_context(Ui* ui) {
     if (!ui)
         return;
+    if (g_sort_picker) {
+        ui_begin(ui);
+        ui_clear(ui, COLOR_BACKGROUND);
+        draw_shop_content(ui);
+        ui_rect(ui, 0, 0, UI_WIDTH, UI_HEIGHT, RGBA8(0, 0, 0, 170));
+        touch_add(0, 0, UI_WIDTH, UI_HEIGHT, TCH_CONTEXT_CLOSE, 0);
+        const int panel_w = 480;
+        const int panel_h = 540;
+        const int panel_x = (UI_WIDTH - panel_w) / 2;
+        const int panel_y = (UI_HEIGHT - panel_h) / 2;
+        ui_rect(ui, panel_x, panel_y, panel_w, panel_h, COLOR_PANEL);
+        ui_rect(ui, panel_x, panel_y, panel_w, 3, COLOR_ACCENT);
+        const int title_width = ui_text_width(ui, "Sort order", 22);
+        ui_text(ui, panel_x + (panel_w - title_width) / 2, panel_y + 22,
+                "Sort order", 22, COLOR_TEXT);
+        const int applied = sort_option_index();
+        for (int i = 0; i < 10; i++) {
+            const int y = panel_y + 72 + i * 40;
+            if (i == g_sort_picker_selected)
+                ui_rect(ui, panel_x + 12, y - 6, panel_w - 24, 34, COLOR_CARD_HOVER);
+            const char* label = sort_option_label(i);
+            const int option_width = ui_text_width(ui, label, 17);
+            const int color = i == g_sort_picker_selected ? COLOR_TEXT
+                            : i == applied ? COLOR_ACCENT : COLOR_MUTED;
+            ui_text(ui, panel_x + (panel_w - option_width) / 2, y + 2, label, 17, color);
+            touch_add(panel_x + 12, y - 6, panel_w - 24, 34, TCH_CONTEXT, i);
+        }
+        const char* footer = "A select   B back";
+        const int footer_width = ui_text_width(ui, footer, 12);
+        ui_text(ui, panel_x + (panel_w - footer_width) / 2, panel_y + panel_h - 24,
+                footer, 12, COLOR_MUTED);
+        touch_add(panel_x + 12, panel_y + panel_h - 32, panel_w - 24, 28,
+                  TCH_CONTEXT_CLOSE, 0);
+        ui_end(ui);
+        return;
+    }
     char sort_option[64];
     char category_option[64];
     snprintf(sort_option, sizeof(sort_option), "Sort order: %s", sort_name());
@@ -6555,16 +6711,8 @@ static void context_action(void) {
             draw_shop(g_ui);
             return;
         case 3:
-            if (g_sort_reverse) {
-                g_sort_reverse = false;
-                g_sort = (g_sort + 1) % 5;
-            } else {
-                g_sort_reverse = true;
-            }
-            invalidate_visible();
-            g_selected = 0;
-            g_scroll_page = 0;
-            clamp_selection();
+            g_sort_picker = true;
+            g_sort_picker_selected = sort_option_index();
             draw_context(g_ui);
             return;
         case 4:
@@ -6576,6 +6724,25 @@ static void context_action(void) {
         default:
             return;
     }
+}
+
+static void sort_picker_apply(void) {
+    int index = g_sort_picker_selected;
+    if (index < 0)
+        index = 0;
+    if (index > 9)
+        index = 9;
+    g_sort = index / 2;
+    g_sort_reverse = (index % 2) != 0;
+    g_sort_picker = false;
+    g_context_menu = false;
+    invalidate_visible();
+    g_selected = 0;
+    g_scroll_page = 0;
+    clamp_selection();
+    save_nav_state_now();
+    set_status("Sort order: %s", sort_name());
+    draw_shop(g_ui);
 }
 
 static bool append_package(HbPackage package) {
@@ -7932,6 +8099,17 @@ static bool handle_confirm_touch(const TouchRegion* region) {
 static bool handle_context_touch(const TouchRegion* region) {
     if (!region)
         return false;
+    if (g_sort_picker) {
+        if (region->kind == TCH_CONTEXT) {
+            g_sort_picker_selected = region->index;
+            sort_picker_apply();
+        } else {
+            g_ignore_b = true;
+            g_sort_picker = false;
+            draw_context(g_ui);
+        }
+        return true;
+    }
     if (region->kind == TCH_CONTEXT) {
         g_context_selected = region->index;
         context_action();
@@ -8553,6 +8731,32 @@ int main(int argc, char** argv) {
         }
 
         if (g_context_menu) {
+            if (g_sort_picker) {
+                if (touch_region && handle_context_touch(touch_region)) {
+                    memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                    continue;
+                }
+                bool picker_changed = false;
+                if ((down & HidNpadButton_Up) || key_up) {
+                    if (g_sort_picker_selected > 0)
+                        g_sort_picker_selected--;
+                    picker_changed = true;
+                } else if ((down & HidNpadButton_Down) || key_down) {
+                    if (g_sort_picker_selected < 9)
+                        g_sort_picker_selected++;
+                    picker_changed = true;
+                } else if ((down & HidNpadButton_A) || key_accept) {
+                    sort_picker_apply();
+                } else if ((down & HidNpadButton_B) || key_exit) {
+                    g_ignore_b = true;
+                    g_sort_picker = false;
+                    draw_context(&ui);
+                }
+                memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
+                if (picker_changed)
+                    draw_context(&ui);
+                continue;
+            }
             if (touch_region && handle_context_touch(touch_region)) {
                 memcpy(g_previous_keys, keyboard.keys, sizeof(g_previous_keys));
                 continue;

@@ -350,6 +350,7 @@ static int setup_device(usb_plan_t *p, bool quiet)
     char s[16];
     Result rc;
 
+    g_generic_mode = false; /* raw service sessions below */
     TRY("language string", usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
     TRY("string descriptors", usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
     TRY("string descriptors", usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
@@ -405,73 +406,115 @@ static int setup_device(usb_plan_t *p, bool quiet)
 }
 
 /* The libnx-wrapper sequence used by All NRO Store 4.4.22 (known good on the
- * user's console). It is the safety net when a firmware build implements
+ * user's console). Copied verbatim from that release - descriptor order, BOS
+ * placement, interrupt packet size and SetZlt call all matter for Windows'
+ * WUDFWpdMtp enumeration. It is the safety net when a firmware implements
  * usb:ds closer to Switch 1 than to the native form above. */
-static int setup_device_generic(bool quiet)
+static Result append_speed_config(UsbDeviceSpeed speed,
+                                  const struct usb_interface_descriptor *intf,
+                                  const struct usb_endpoint_descriptor *eps,
+                                  const struct usb_ss_endpoint_companion_descriptor *comp)
 {
-    static const u16 langs[] = { 0x0409 };
-    u8 iManufacturer = 0, iProduct = 0, iSerial = 0, iInterface = 0;
-    struct usb_device_descriptor dev;
-    char s[16];
-    Result rc;
-
-    g_generic_mode = true;
-    TRY("language string", usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
-    TRY("manufacturer str", usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
-    TRY("product str", usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
-    TRY("serial str", usbDsAddUsbStringDescriptor(&iSerial, g_serial));
-    TRY("interface str", usbDsAddUsbStringDescriptor(&iInterface, "MTP"));
-
-    fill_device_descriptor(&dev, iManufacturer, iProduct, iSerial);
-    TRY("USB 2 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
-    dev.bcdUSB = 0x0110;
-    TRY("USB 1 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev));
-    dev.bcdUSB = 0x0300;
-    dev.bMaxPacketSize0 = 0x09;
-    rc = usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
-    if (R_SUCCEEDED(rc)) rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev);
-    const bool super = R_SUCCEEDED(rc);
-    if (!super && !quiet) {
-        rc_short(s, sizeof(s), rc);
-        status_log("USB: libnx USB 3 descriptors refused (%s), skipping", s);
-    }
-
-    TRY("register interface", usbDsRegisterInterface(&g_intf));
-    const u8 slot = g_intf->interface_index;
-    mtp_descs_t d;
-    fill_descs(&d, slot, iInterface);
-
-    static const UsbDeviceSpeed speeds[] = { UsbDeviceSpeed_Full, UsbDeviceSpeed_High, UsbDeviceSpeed_Super };
-    static const u16 mps_for[] = { 0x40, 0x200, 0x400 };
-    for (size_t i = 0; i < 3; i++) {
-        if (speeds[i] == UsbDeviceSpeed_Super && !super) continue;
-        d.in.wMaxPacketSize = d.out.wMaxPacketSize = mps_for[i];
-        const bool ss = speeds[i] == UsbDeviceSpeed_Super;
-        const struct { const void *p; size_t n; } parts[] = {
-            { &d.intf, USB_DT_INTERFACE_SIZE },
-            { &d.in, USB_DT_ENDPOINT_SIZE },
-            { ss ? (const void *)&k_comp_bulk : NULL, ss ? USB_DT_SS_ENDPOINT_COMPANION_SIZE : 0 },
-            { &d.out, USB_DT_ENDPOINT_SIZE },
-            { ss ? (const void *)&k_comp_bulk : NULL, ss ? USB_DT_SS_ENDPOINT_COMPANION_SIZE : 0 },
-            { &d.irq, USB_DT_ENDPOINT_SIZE },
-            { ss ? (const void *)&k_comp_irq : NULL, ss ? USB_DT_SS_ENDPOINT_COMPANION_SIZE : 0 },
-        };
-        for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
-            if (!parts[k].p) continue;
-            TRY("device configuration", usbDsInterface_AppendConfigurationData(g_intf, speeds[i], parts[k].p, parts[k].n));
+    Result rc = usbDsInterface_AppendConfigurationData(g_intf, speed, intf, USB_DT_INTERFACE_SIZE);
+    if (R_FAILED(rc)) return rc;
+    for (int i = 0; i < 3; i++) {
+        rc = usbDsInterface_AppendConfigurationData(g_intf, speed, &eps[i], USB_DT_ENDPOINT_SIZE);
+        if (R_FAILED(rc)) return rc;
+        if (comp) {
+            rc = usbDsInterface_AppendConfigurationData(g_intf, speed, &comp[i], USB_DT_SS_ENDPOINT_COMPANION_SIZE);
+            if (R_FAILED(rc)) return rc;
         }
     }
+    return 0;
+}
 
-    TRY("register EP IN", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_in, d.in.bEndpointAddress));
-    TRY("register EP OUT", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_out, d.out.bEndpointAddress));
-    TRY("register EP IRQ", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_irq, d.irq.bEndpointAddress));
+static int setup_device_generic(bool quiet)
+{
+    (void)quiet;
+    static const u16 langs[1] = { 0x0409 }; /* en-US */
+    u8 iManufacturer = 0, iProduct = 0, iSerial = 0, iInterface = 0;
+
+    g_generic_mode = true;
+    TRY("language string",    usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
+    TRY("manufacturer str",   usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
+    TRY("product str",        usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
+    TRY("serial str",         usbDsAddUsbStringDescriptor(&iSerial, g_serial));
+    TRY("interface str",      usbDsAddUsbStringDescriptor(&iInterface, "MTP"));
+
+    struct usb_device_descriptor dev = {
+        .bLength            = USB_DT_DEVICE_SIZE,
+        .bDescriptorType    = USB_DT_DEVICE,
+        .bcdUSB             = 0x0110,
+        .bDeviceClass       = 0x00,
+        .bDeviceSubClass    = 0x00,
+        .bDeviceProtocol    = 0x00,
+        .bMaxPacketSize0    = 0x40,
+        .idVendor           = MTP_VID,
+        .idProduct          = MTP_PID,
+        .bcdDevice          = 0x0100,
+        .iManufacturer      = iManufacturer,
+        .iProduct           = iProduct,
+        .iSerialNumber      = iSerial,
+        .bNumConfigurations = 0x01,
+    };
+    TRY("USB 1 device desc",  usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev));
+    dev.bcdUSB = 0x0200;
+    TRY("USB 2 device desc",  usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
+    dev.bcdUSB = 0x0300;
+    dev.bMaxPacketSize0 = 0x09; /* 2^9 = 512 bytes for SuperSpeed EP0 */
+    TRY("USB 3 device desc",  usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev));
+    TRY("USB 3 BOS desc",     usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos)));
+
+    TRY("register interface", usbDsRegisterInterface(&g_intf));
+    u8 num = g_intf->interface_index;
+
+    struct usb_interface_descriptor intf = {
+        .bLength            = USB_DT_INTERFACE_SIZE,
+        .bDescriptorType    = USB_DT_INTERFACE,
+        .bInterfaceNumber   = num,
+        .bNumEndpoints      = 3,
+        .bInterfaceClass    = 0x06, /* Still Image / PTP / MTP */
+        .bInterfaceSubClass = 0x01,
+        .bInterfaceProtocol = 0x01,
+        .iInterface         = iInterface,
+    };
+
+    u8 addr_in   = (u8)(USB_ENDPOINT_IN  | (num + 1));
+    u8 addr_out  = (u8)(USB_ENDPOINT_OUT | (num + 1));
+    u8 addr_intr = (u8)(USB_ENDPOINT_IN  | (num + 2));
+
+    struct usb_endpoint_descriptor eps[3] = {
+        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_in,   USB_TRANSFER_TYPE_BULK,      0x0040, 0 },
+        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_out,  USB_TRANSFER_TYPE_BULK,      0x0040, 0 },
+        { USB_DT_ENDPOINT_SIZE, USB_DT_ENDPOINT, addr_intr, USB_TRANSFER_TYPE_INTERRUPT, 0x001C, 6 },
+    };
+    TRY("USB 1 config", append_speed_config(UsbDeviceSpeed_Full, &intf, eps, NULL));
+
+    eps[0].wMaxPacketSize = eps[1].wMaxPacketSize = 0x0200;
+    TRY("USB 2 config", append_speed_config(UsbDeviceSpeed_High, &intf, eps, NULL));
+
+    eps[0].wMaxPacketSize = eps[1].wMaxPacketSize = 0x0400;
+    struct usb_ss_endpoint_companion_descriptor comp[3] = {
+        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x0F, 0, 0 },    /* 16-packet SuperSpeed bursts */
+        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x0F, 0, 0 },
+        { sizeof(comp[0]), USB_DT_SS_ENDPOINT_COMPANION, 0x00, 0, 0x1C },
+    };
+    TRY("USB 3 config", append_speed_config(UsbDeviceSpeed_Super, &intf, eps, comp));
+
+    TRY("register EP IN",   usbDsInterface_RegisterEndpoint(g_intf, &g_ep_in,  addr_in));
+    TRY("register EP OUT",  usbDsInterface_RegisterEndpoint(g_intf, &g_ep_out, addr_out));
+    TRY("register EP IRQ",  usbDsInterface_RegisterEndpoint(g_intf, &g_ep_irq, addr_intr));
     TRY("enable interface", usbDsInterface_EnableInterface(g_intf));
+
+    /* Multi-chunk data phases are posted across separate buffers: do not let
+     * the controller auto-append a ZLP after every buffer! */
     (void)usbDsEndpoint_SetZlt(g_ep_in, false);
-    TRY("enable usb:ds", usbDsEnable());
+
+    TRY("enable usb:ds",    usbDsEnable());
 
     g_plan_cmd = 10;
     g_plan_full = true;
-    g_plan_super = super;
+    g_plan_super = true;
     return TP_OK;
 }
 
@@ -837,8 +880,10 @@ static void cancel_ep(UsbDsEndpoint *ep, bool *posted)
 {
     if (!*posted || !ep) return;
     usbDsEndpoint_Cancel(ep);
-    eventWait(&ep->CompletionEvent, 500000000ull);
-    eventClear(&ep->CompletionEvent);
+    if (R_SUCCEEDED(eventWait(&ep->CompletionEvent, 500000000ull)))
+        eventClear(&ep->CompletionEvent);
+    UsbDsReportData rep;
+    usbDsEndpoint_GetReportData(ep, &rep);
     *posted = false;
 }
 

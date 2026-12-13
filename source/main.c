@@ -330,6 +330,8 @@ static int g_repo_scroll;
 static bool g_network_ready;
 static TransferServer* g_transfer_server;
 static bool g_transfer_enabled = true;
+/* Set while the HTTP server is paused so USB device mode gets the whole CPU. */
+static bool g_wifi_paused_for_usb;
 static bool g_show_transfer_panel = false;
 static MtpServerStatus g_mtp_status;
 static int g_transfer_scroll = 0;
@@ -3163,15 +3165,34 @@ static void toggle_usb_mode(void) {
     if (mtp_server_running()) {
         usb_meter_reset();
         mtp_server_stop();
-        set_status("USB transfer stopped.");
+        if (g_wifi_paused_for_usb) {
+            g_wifi_paused_for_usb = false;
+            ensure_transfer_server();
+            set_status("USB stopped. Wi-Fi 7777 is available again.");
+        } else {
+            set_status("USB transfer stopped.");
+        }
     } else {
-        /* Wi-Fi (7777) keeps serving while USB negotiates: both run together. */
+        /* The reference USB app runs with no HTTP server at all. Pausing :7777
+         * hands the whole CPU and the SD queue to the MTP worker, then it is
+         * restored as soon as USB mode stops. */
+        if (g_transfer_server && g_transfer_enabled) {
+            transfer_server_stop(g_transfer_server);
+            g_transfer_server = NULL;
+            g_wifi_paused_for_usb = true;
+        }
         char usb_error[160] = "";
         if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
+            if (g_wifi_paused_for_usb) {
+                g_wifi_paused_for_usb = false;
+                ensure_transfer_server();
+            }
             set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
         } else {
             usb_meter_reset();
-            set_status("USB mode on. Connect the bottom USB-C port to your PC.");
+            set_status(g_wifi_paused_for_usb
+                           ? "USB mode on, Wi-Fi paused. Plug the bottom USB-C port into the PC."
+                           : "USB mode on. Connect the bottom USB-C port to your PC.");
         }
     }
     mtp_server_get_status(&g_mtp_status);

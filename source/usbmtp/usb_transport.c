@@ -56,10 +56,15 @@ static char g_serial[32] = "ALLNROSTORE001";
 /* Diagnostics mirrored to usb.log by mtp_server_get_status(). */
 static u32 g_plan_cmd = 0;
 static bool g_plan_full, g_plan_super;
+static bool g_generic_mode; /* libnx wrapper path (the 4.4.22 known-good one) */
 
 /* Cable-pull recovery state (reset by tp_init). */
 static bool g_was_configured;
 static uint64_t g_detached_since_ms;
+static bool g_any_configured;   /* the host configured us at least once */
+static uint64_t g_init_ms;      /* when the current usb:ds session started */
+static bool g_prefer_generic;   /* the libnx form is the one that enumerates here */
+static bool g_fallback_tried;   /* this session already fell back once */
 
 void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
 
@@ -78,7 +83,8 @@ void tp_setup_info(char *out, size_t size)
 {
     if (!out || !size) return;
     snprintf(out, size,
-             "switch2 transport cmd=%u%s%s serial=%s mps=%u",
+             "%s transport cmd=%u%s%s serial=%s mps=%u",
+             g_generic_mode ? "libnx" : "switch2",
              (unsigned)g_plan_cmd, g_plan_full ? " usb1" : "",
              g_plan_super ? " usb3" : "", g_serial, (unsigned)g_mps);
 }
@@ -181,6 +187,14 @@ static Result register_endpoint(UsbDsEndpoint *ep, u8 address, bool *event_step)
  * closed the session itself. */
 static void release_objects(void)
 {
+    if (g_generic_mode) {
+        /* libnx owns these objects; usbDsExit() closes them. */
+        g_intf = NULL;
+        g_ep_in = g_ep_out = g_ep_irq = NULL;
+        g_rd_posted = g_wr_posted = false;
+        g_generic_mode = false;
+        return;
+    }
     for (int i = 0; i < 3; i++) {
         UsbDsEndpoint *ep = &g_ep_obj[i];
         if (!ep->initialized) continue;
@@ -390,6 +404,114 @@ static int setup_device(usb_plan_t *p, bool quiet)
     return TP_OK;
 }
 
+/* The libnx-wrapper sequence used by All NRO Store 4.4.22 (known good on the
+ * user's console). It is the safety net when a firmware build implements
+ * usb:ds closer to Switch 1 than to the native form above. */
+static int setup_device_generic(bool quiet)
+{
+    static const u16 langs[] = { 0x0409 };
+    u8 iManufacturer = 0, iProduct = 0, iSerial = 0, iInterface = 0;
+    struct usb_device_descriptor dev;
+    char s[16];
+    Result rc;
+
+    g_generic_mode = true;
+    TRY("language string", usbDsAddUsbLanguageStringDescriptor(NULL, langs, 1));
+    TRY("manufacturer str", usbDsAddUsbStringDescriptor(&iManufacturer, "Nintendo"));
+    TRY("product str", usbDsAddUsbStringDescriptor(&iProduct, "Nintendo Switch 2"));
+    TRY("serial str", usbDsAddUsbStringDescriptor(&iSerial, g_serial));
+    TRY("interface str", usbDsAddUsbStringDescriptor(&iInterface, "MTP"));
+
+    fill_device_descriptor(&dev, iManufacturer, iProduct, iSerial);
+    TRY("USB 2 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_High, &dev));
+    dev.bcdUSB = 0x0110;
+    TRY("USB 1 device desc", usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Full, &dev));
+    dev.bcdUSB = 0x0300;
+    dev.bMaxPacketSize0 = 0x09;
+    rc = usbDsSetBinaryObjectStore(k_bos, sizeof(k_bos));
+    if (R_SUCCEEDED(rc)) rc = usbDsSetUsbDeviceDescriptor(UsbDeviceSpeed_Super, &dev);
+    const bool super = R_SUCCEEDED(rc);
+    if (!super && !quiet) {
+        rc_short(s, sizeof(s), rc);
+        status_log("USB: libnx USB 3 descriptors refused (%s), skipping", s);
+    }
+
+    TRY("register interface", usbDsRegisterInterface(&g_intf));
+    const u8 slot = g_intf->interface_index;
+    mtp_descs_t d;
+    fill_descs(&d, slot, iInterface);
+
+    static const UsbDeviceSpeed speeds[] = { UsbDeviceSpeed_Full, UsbDeviceSpeed_High, UsbDeviceSpeed_Super };
+    static const u16 mps_for[] = { 0x40, 0x200, 0x400 };
+    for (size_t i = 0; i < 3; i++) {
+        if (speeds[i] == UsbDeviceSpeed_Super && !super) continue;
+        d.in.wMaxPacketSize = d.out.wMaxPacketSize = mps_for[i];
+        const bool ss = speeds[i] == UsbDeviceSpeed_Super;
+        const struct { const void *p; size_t n; } parts[] = {
+            { &d.intf, USB_DT_INTERFACE_SIZE },
+            { &d.in, USB_DT_ENDPOINT_SIZE },
+            { ss ? (const void *)&k_comp_bulk : NULL, ss ? USB_DT_SS_ENDPOINT_COMPANION_SIZE : 0 },
+            { &d.out, USB_DT_ENDPOINT_SIZE },
+            { ss ? (const void *)&k_comp_bulk : NULL, ss ? USB_DT_SS_ENDPOINT_COMPANION_SIZE : 0 },
+            { &d.irq, USB_DT_ENDPOINT_SIZE },
+            { ss ? (const void *)&k_comp_irq : NULL, ss ? USB_DT_SS_ENDPOINT_COMPANION_SIZE : 0 },
+        };
+        for (size_t k = 0; k < sizeof(parts) / sizeof(parts[0]); k++) {
+            if (!parts[k].p) continue;
+            TRY("device configuration", usbDsInterface_AppendConfigurationData(g_intf, speeds[i], parts[k].p, parts[k].n));
+        }
+    }
+
+    TRY("register EP IN", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_in, d.in.bEndpointAddress));
+    TRY("register EP OUT", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_out, d.out.bEndpointAddress));
+    TRY("register EP IRQ", usbDsInterface_RegisterEndpoint(g_intf, &g_ep_irq, d.irq.bEndpointAddress));
+    TRY("enable interface", usbDsInterface_EnableInterface(g_intf));
+    (void)usbDsEndpoint_SetZlt(g_ep_in, false);
+    TRY("enable usb:ds", usbDsEnable());
+
+    g_plan_cmd = 10;
+    g_plan_full = true;
+    g_plan_super = super;
+    return TP_OK;
+}
+
+/* Opens usb:ds and applies one descriptor plan. Cleans up on failure so the
+ * next strategy starts from a fresh session. */
+static int open_plan(usb_plan_t *p, bool quiet)
+{
+    TRY("open usb:ds", usbDsInitialize());
+    int r = setup_device(p, quiet);
+    if (r == TP_OK) {
+        g_up = true;
+        g_init_ms = status_now_ms();
+        return TP_OK;
+    }
+    release_objects();
+    usbDsExit();
+    return r;
+}
+
+static int open_generic(void)
+{
+    TRY("open usb:ds (libnx)", usbDsInitialize());
+    int r = setup_device_generic(true);
+    if (r == TP_OK) {
+        g_up = true;
+        g_init_ms = status_now_ms();
+        return TP_OK;
+    }
+    release_objects();
+    usbDsExit();
+    return r;
+}
+
+static void rc_short_log(const char *what, const char *step, Result rc)
+{
+    char s[16];
+    rc_short(s, sizeof(s), rc);
+    status_log("!! %s: %s %s", what, step ? step : "?", s);
+}
+
 /* ---- probe: find the AppendConfigurationData form this console takes ------------
  * Every attempt runs in its own session: usb:ds closes a session after a
  * request it doesn't accept, and nothing is enabled, so no host sees them. */
@@ -553,11 +675,12 @@ static bool probe(usb_plan_t *out)
 
 int tp_init(void)
 {
-    char s[16];
     g_fail_step = "";
     g_logged_speed = 0xFFFFFFFFu;
     g_was_configured = false;
     g_detached_since_ms = 0;
+    g_any_configured = false;
+    g_fallback_tried = false;
 
     if (!g_zlp_buf) {
         g_zlp_buf = aligned_alloc(0x1000, 0x1000);
@@ -569,25 +692,38 @@ int tp_init(void)
         memset(g_zlp_buf, 0, 0x1000);
     }
 
-    /* 1. The Switch 2 form (all speeds). Opens usb:ds through kaiHEN's SM
-     *    proxy and binds this process. */
+    /* 0. A previous session already proved the libnx form is what the host
+     *    enumerates here, so keep using it after a cable pull. */
+    if (g_prefer_generic) {
+        if (open_generic() == TP_OK) {
+            status_log("USB: libnx transport ready (cmd 10)");
+            return TP_OK;
+        }
+        rc_short_log("USB libnx form", g_fail_step, g_last_rc);
+        g_prefer_generic = false;
+    }
+
+    /* 1. The native Switch 2 form (cmd 6, raw endpoint sessions). Opens
+     *    usb:ds through kaiHEN's SM proxy and binds this process. */
     usb_plan_t plan = k_switch2_plan;
-    TRY("open usb:ds", usbDsInitialize());
-    int r = setup_device(&plan, false);
-    if (r == TP_OK) {
-        g_up = true;
+    if (open_plan(&plan, false) == TP_OK) {
         status_log("USB: Switch 2 transport ready (cmd 6)%s%s",
                    plan.full ? ", usb1" : "", plan.super ? ", usb3" : "");
         return TP_OK;
     }
-    release_objects();
-    usbDsExit();
-    if (strstr(g_fail_step, "configuration") == NULL) return r;
+    rc_short_log("USB switch2 form", g_fail_step, g_last_rc);
 
-    rc_short(s, sizeof(s), g_last_rc);
-    status_log("!! USB, Switch 2 form: %s %s", g_fail_step, s);
+    /* 2. The libnx-wrapper form (what 4.4.22 shipped and the user's console
+     *    accepted). Keeps enumeration working if a firmware moves the IPC. */
+    if (open_generic() == TP_OK) {
+        g_prefer_generic = true;
+        status_log("USB: libnx transport ready (cmd 10)");
+        return TP_OK;
+    }
+    rc_short_log("USB libnx form", g_fail_step, g_last_rc);
 
-    /* 2. Find the form this console takes, then set up again with it. */
+    /* 3. Unknown future shape: probe every plausible form, then set up with
+     *    the first one that works. */
     usb_plan_t found;
     if (!probe(&found)) {
         status_log("!! USB: no configuration form worked (log above)");
@@ -596,16 +732,11 @@ int tp_init(void)
     status_log("USB: retry with cmd %u %s%s%s, usb1 %s, usb3 %s", (unsigned)found.cmd, buf_name(found.buf),
                found.pre11 ? "+pre11" : "", found.blob ? " one-call" : "",
                found.full ? "on" : "off", found.super ? "on" : "off");
-    TRY("open usb:ds", usbDsInitialize());
-    r = setup_device(&found, true);
-    if (r == TP_OK) {
-        g_up = true;
+    if (open_plan(&found, true) == TP_OK) {
         status_log("USB: setup OK");
         return TP_OK;
     }
-    release_objects();
-    usbDsExit();
-    return r;
+    return TP_ERROR;
 }
 
 void tp_exit(void)
@@ -617,6 +748,8 @@ void tp_exit(void)
     g_logged_speed = 0xFFFFFFFFu;
     g_was_configured = false;
     g_detached_since_ms = 0;
+    g_any_configured = false;
+    g_init_ms = 0;
 }
 
 int tp_is_configured(void)
@@ -647,9 +780,28 @@ int tp_wait_configured(uint32_t timeout_ms)
         Result rc = usbDsGetState(&st);
         if (R_SUCCEEDED(rc) && st == UsbState_Configured) {
             g_was_configured = true;
+            g_any_configured = true;
             g_detached_since_ms = 0;
             refresh_speed();
             return TP_OK;
+        }
+
+        /* The session opened but the host never configured us - Windows gave
+         * up on the descriptor set (the "Code 10" symptom). Once per session,
+         * after 12 s, rebuild as the libnx form, which is the path 4.4.22
+         * proved working on this console. */
+        if (!g_any_configured && !g_fallback_tried && g_up &&
+            status_now_ms() - g_init_ms >= 12000) {
+            g_fallback_tried = true;
+            status_log("USB: host did not configure usb after 12 s, retrying as libnx form");
+            tp_exit();
+            if (open_generic() == TP_OK) {
+                g_prefer_generic = true;
+                status_log("USB: libnx transport ready (fallback)");
+                continue;
+            }
+            rc_short_log("USB libnx fallback", g_fail_step, g_last_rc);
+            return TP_ERROR;
         }
 
         /* A cable pull leaves us: re-register usb:ds after it stayed

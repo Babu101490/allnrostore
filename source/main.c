@@ -409,6 +409,7 @@ typedef enum {
     TCH_TRANSFER_TAB_USB,
     TCH_TRANSFER_CLOSE,
     TCH_USB_TOGGLE,
+    TCH_WIFI_TOGGLE,
     TCH_SCREEN_OFF,
     TCH_ITEM,
     TCH_ITEM_ACTION,
@@ -3114,13 +3115,33 @@ static void usb_meter_sample(const MtpServerStatus* s) {
 }
 
 static void ensure_transfer_server(void) {
-    if (g_transfer_server)
+    if (!g_transfer_enabled || g_transfer_server)
         return;
     char terr[128] = {0};
     if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
         set_status("Transfer port ready: 7777");
     else
         set_status("Transfer server: %s", terr);
+}
+
+static void toggle_transfer_server(void) {
+    if (g_transfer_server) {
+        transfer_server_stop(g_transfer_server);
+        g_transfer_server = NULL;
+        g_transfer_enabled = false;
+        set_status("Transfer server stopped.");
+        log_event("Wi-Fi transfer server stopped by user");
+    } else {
+        char terr[128] = {0};
+        g_transfer_enabled = true;
+        if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0) {
+            set_status("Transfer server started on port 7777.");
+            log_event("Wi-Fi transfer server started on port 7777");
+        } else {
+            g_transfer_enabled = false;
+            set_status("Transfer server failed: %s", terr);
+        }
+    }
 }
 
 static void open_transfer_panel(int tab) {
@@ -3144,21 +3165,10 @@ static void toggle_usb_mode(void) {
         mtp_server_stop();
         set_status("USB transfer stopped.");
     } else {
-        /* Pause Wi-Fi transfer serving while USB negotiates for maximum
-         * USB speed (USB itself stays independent; server resumes on stop). */
-        bool paused = false;
-        if (g_transfer_server) {
-            transfer_server_stop(g_transfer_server);
-            g_transfer_server = NULL;
-            paused = true;
-            log_event("USB start: Wi-Fi transfer server paused for USB speed");
-        }
-        (void)paused;
+        /* Wi-Fi (7777) keeps serving while USB negotiates: both run together. */
         char usb_error[160] = "";
         if (mtp_server_start("sdmc:/", usb_error, sizeof(usb_error)) != 0) {
             set_status("%s", usb_error[0] ? usb_error : "USB could not start.");
-            /* Resume Wi-Fi server if USB failed to start. */
-            ensure_transfer_server();
         } else {
             usb_meter_reset();
             set_status("USB mode on. Connect the bottom USB-C port to your PC.");
@@ -3229,19 +3239,21 @@ static void draw_transfer_footer(Ui* ui) {
     struct {
         const char* label;
         TouchKind kind;
-    } chips[6];
+    } chips[7];
     chips[0].label = "ZL/ZR Tabs";
     chips[0].kind = TCH_NONE;
     chips[1].label = g_transfer_tab == 1 ? "A Start/stop" : "A Refresh";
     chips[1].kind = TCH_NONE;
     chips[2].label = "Y USB on/off";
     chips[2].kind = TCH_USB_TOGGLE;
-    chips[3].label = "B Close";
-    chips[3].kind = TCH_TRANSFER_CLOSE;
-    chips[4].label = "- Lock screen";
-    chips[4].kind = TCH_SCREEN_OFF;
-    chips[5].label = "+ Exit";
-    chips[5].kind = TCH_NONE;
+    chips[3].label = "X Wi-Fi on/off";
+    chips[3].kind = TCH_WIFI_TOGGLE;
+    chips[4].label = "B Close";
+    chips[4].kind = TCH_TRANSFER_CLOSE;
+    chips[5].label = "- Lock screen";
+    chips[5].kind = TCH_SCREEN_OFF;
+    chips[6].label = "+ Exit";
+    chips[6].kind = TCH_NONE;
     int x = text_x;
     const int y = 688;
     const int height = 24;
@@ -3267,7 +3279,7 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
         return;
     const MtpServerStatus* s = &g_mtp_status;
     const int gap = 12;
-    const int left_w = width * 44 / 100;
+    const int left_w = width * 50 / 100;
     const int right_w = width - left_w - gap;
 
     const char* label;
@@ -3335,13 +3347,14 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
         snprintf(link, sizeof(link), "No USB link yet - check the cable");
     ui_text(ui, x + 16, y + 46, link, 11,
             s->link_mps ? COLOR_REINSTALL : COLOR_MUTED);
-    ui_text_truncated(ui, x + 16, y + 68, s->error[0] ? s->error : hint, 10,
-                      s->error[0] ? COLOR_RED : COLOR_MUTED, left_w - 196);
-
-    const int btn_w = 150;
+    const int btn_w = 138;
     const int btn_h = 34;
     const int btn_x = x + left_w - btn_w - 16;
+    const int wifi_btn_x = btn_x - btn_w - 10;
     const int btn_y = y + 58;
+    const int hint_w = wifi_btn_x - x - 24;
+    ui_text_truncated(ui, x + 16, y + 68, s->error[0] ? s->error : hint, 10,
+                      s->error[0] ? COLOR_RED : COLOR_MUTED, hint_w > 40 ? hint_w : 40);
     if (s->running)
         draw_pill(ui, btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
                   RGBA8(76, 26, 40, 255), "Y  Stop USB", 12, COLOR_TEXT);
@@ -3349,6 +3362,17 @@ static void draw_usb_tab(Ui* ui, int x, int y, int width) {
         draw_pill(ui, btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
                   "Y  Start USB", 12, RGBA8(255, 255, 255, 255));
     touch_add(btn_x, btn_y, btn_w, btn_h, TCH_USB_TOGGLE, 0);
+    /* Wi-Fi toggle sits beside the USB button: both services run together
+     * by default and either can be stopped from here. */
+    if (wifi_btn_x >= x + 8) {
+        if (g_transfer_server)
+            draw_pill(ui, wifi_btn_x, btn_y, btn_w, btn_h, RGBA8(120, 42, 58, 255),
+                      RGBA8(76, 26, 40, 255), "Stop Wi-Fi", 12, COLOR_TEXT);
+        else
+            draw_pill(ui, wifi_btn_x, btn_y, btn_w, btn_h, COLOR_ACCENT, COLOR_ACCENT_ALT,
+                      "Start Wi-Fi", 12, RGBA8(255, 255, 255, 255));
+        touch_add(wifi_btn_x, btn_y, btn_w, btn_h, TCH_WIFI_TOGGLE, 0);
+    }
 
     /* Session totals */
     const int sx = x + left_w + gap;
@@ -8009,6 +8033,10 @@ static bool handle_shop_touch(const TouchRegion* region, int x, int y) {
             toggle_usb_mode();
             draw_shop(g_ui);
             return true;
+        case TCH_WIFI_TOGGLE:
+            toggle_transfer_server();
+            draw_shop(g_ui);
+            return true;
         case TCH_SCREEN_OFF:
             /* Handled on the next UI frame so the tap itself does not wake
              * the panel again. Transfers keep running with the LCD dark. */
@@ -8178,13 +8206,7 @@ static bool handle_settings_touch(const TouchRegion* region) {
             case 5: clear_catalog_cache(); break;
             case 6: manual_self_update_check(); break;
             case 7:
-                if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; set_status("Transfer server stopped."); }
-                else {
-                    char terr[128]={0};
-                    if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
-                        set_status("Transfer server started on port 7777.");
-                    else set_status("Transfer server failed: %s", terr);
-                }
+                toggle_transfer_server();
                 draw_settings(g_ui);
                 break;
             default: break;
@@ -8447,9 +8469,8 @@ int main(int argc, char** argv) {
     nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
-    /* Wi-Fi transfer server is not auto-started; it starts when the user opens
-     * the Wi-Fi transfer panel (keeps USB independent, like NS2xUSBDirect). */
-    g_transfer_enabled = false;
+    /* Wi-Fi (7777) and USB MTP both start by default and run together;
+     * either service can be stopped from the Transfer panel. */
 
     hidInitializeKeyboard();
     draw_loading(&ui, "Starting...", 40);
@@ -8461,6 +8482,10 @@ int main(int argc, char** argv) {
     draw_loading(&ui, "Ready", 100);
     if (g_network_ready && g_manifest.count > 0)
         icon_prefetch_start(false);
+    if (g_network_ready)
+        ensure_transfer_server();
+    if (!mtp_server_running())
+        toggle_usb_mode();
     if (catalog_sync_start())
         set_status("Syncing catalog in background...");
     else if (g_network_ready)
@@ -8886,13 +8911,7 @@ int main(int argc, char** argv) {
                 manual_self_update_check();
             } else if (g_setting_row == 7 &&
                        ((down & HidNpadButton_A) || key_accept)) {
-                if (g_transfer_server) { transfer_server_stop(g_transfer_server); g_transfer_server = NULL; set_status("Transfer server stopped."); }
-                else {
-                    char terr[128]={0};
-                    if (transfer_server_start(&g_transfer_server, 7777, terr, sizeof(terr)) == 0)
-                        set_status("Transfer server started on port 7777.");
-                    else set_status("Transfer server failed: %s", terr);
-                }
+                toggle_transfer_server();
                 changed = true;
             } else if ((down & HidNpadButton_A) || key_accept) {
                 if (g_setting_row == 0)
@@ -9075,8 +9094,11 @@ int main(int argc, char** argv) {
                     toggle_usb_mode();
                 tchanged = true;
             }
-            if ((down & HidNpadButton_X) || key_refresh)
+            if ((down & HidNpadButton_X) || key_refresh) {
+                if (g_transfer_tab == 1)
+                    toggle_transfer_server();
                 tchanged = true;
+            }
             /* Minus turns the picture off (transfers keep running); any button
              * or tap brings it back. */
             if (down & HidNpadButton_Minus) {

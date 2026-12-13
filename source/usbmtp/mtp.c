@@ -210,6 +210,15 @@ static bool     g_pend_valid;
 static uint32_t g_pend_handle;
 static uint64_t g_pend_size;
 
+/* Windows sends the SendObject command packet and the first bytes of the
+ * following data phase (container header, sometimes payload already) in one
+ * bulk transfer. A command is at most 12+5*4 = 32 bytes, so anything beyond
+ * that is data-phase content and must not be thrown away: the old code read
+ * 1024 bytes, parsed 32, and silently dropped the container header, which is
+ * why every >4 GiB copy died before a single payload byte was stored. */
+static uint8_t  g_carry[2048];
+static uint32_t g_carry_len;
+
 static bool stop_requested(void) { return g_cfg.stop && *g_cfg.stop; }
 
 /* ---- small utils -------------------------------------------------------- */
@@ -504,18 +513,37 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
     uint64_t t0 = status_now_ms(), t_sink = 0, next_report = 256ull << 20;
     bool hdr_logged = false;
 
+    /* Data that arrived glued to the command packet is the start of this
+     * phase; serve it before touching the endpoint. */
+    uint32_t carry = g_carry_len;
+    g_carry_len = 0;
+    if (carry > sizeof(g_carry)) carry = sizeof(g_carry);
+    if (carry) {
+        memcpy(g_buf[cur], g_carry, carry);
+        if (track) status_log("rx: %u bytes arrived with the command (data phase already started)",
+                              (unsigned)carry);
+    }
+
     /* First read: exact size if we know it; otherwise one packet, which is
      * enough to learn the length without risking an over-read. */
-    uint32_t post = (hint != LEN_UNKNOWN && hint + 12 < g_buf_sz) ? round_up((uint32_t)hint + 12, mps)
-                  : (hint != LEN_UNKNOWN ? g_buf_sz : mps);
-    if ((r = tp_read_begin(g_buf[cur], post))) {
-        if (track) status_log("!! rx: post %u failed r=%d (before any data)", post, r);
-        return r;
+    uint32_t post = 0;
+    if (!carry) {
+        post = (hint != LEN_UNKNOWN && hint + 12 < g_buf_sz) ? round_up((uint32_t)hint + 12, mps)
+             : (hint != LEN_UNKNOWN ? g_buf_sz : mps);
+        if ((r = tp_read_begin(g_buf[cur], post))) {
+            if (track) status_log("!! rx: post %u failed r=%d (before any data)", post, r);
+            return r;
+        }
     }
 
     for (;;) {
         uint32_t n;
-        if ((r = tp_read_end(&n, XFER_TIMEOUT_MS))) {
+        bool from_carry = false;
+        if (carry) {
+            n = carry;
+            carry = 0;
+            from_carry = true;
+        } else if ((r = tp_read_end(&n, XFER_TIMEOUT_MS))) {
             if (track) {
                 status_log("!! rx: read failed r=%d after %llu MiB (%u posts, last %u/%u)",
                            r, (unsigned long long)(res->got >> 20),
@@ -526,7 +554,7 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
         res->last_n = n;
         res->last_post = post;
         res->posts++;
-        const bool short_pkt = n < post;
+        const bool short_pkt = !from_carry && n < post;
         uint8_t *b = g_buf[cur];
         uint32_t pos = 0;
         bool header_only = false;
@@ -1260,8 +1288,9 @@ static int op_send_object(const req_t *rq, resp_t *rs)
     uint64_t open_ms = status_now_ms() - open_t0;
     mtp_sfsink_t f = { slot, 0, 0, 0 };
 
-    status_log("<- PC   %s: %s bytes, slot %d, open %llu ms", name,
-               hint == LEN_UNKNOWN ? "unknown" : "declared", slot,
+    status_log("<- PC   %s: %s %llu bytes, slot %d, open %llu ms", name,
+               hint == LEN_UNKNOWN ? "unknown" : "declared",
+               (unsigned long long)(hint == LEN_UNKNOWN ? 0 : hint), slot,
                (unsigned long long)open_ms);
 
     status_xfer_begin(DIR_TO_SWITCH, name, hint);
@@ -2132,6 +2161,14 @@ void mtp_run(void)
         const uint32_t clen = rd32(g_cmd);
         if (rd16(g_cmd + 4) != CT_COMMAND || clen < 12 || clen > n) continue;
 
+        /* Anything the host glued to the command belongs to the data phase the
+         * command starts (or to nothing, in which case it is discarded below). */
+        uint32_t extra = n - clen;
+        if (extra > sizeof(g_carry)) extra = sizeof(g_carry);
+        if (extra) memcpy(g_carry, g_cmd + clen, extra);
+        g_carry_len = extra;
+        if (extra && rd16(g_cmd + 6) == OP_SendObject)
+            status_log("cmd: SendObject carried %u data-phase bytes", (unsigned)extra);
         req_t rq;
         memset(&rq, 0, sizeof(rq));
         rq.code = rd16(g_cmd + 6);
@@ -2153,6 +2190,7 @@ void mtp_run(void)
         } else {
             r = fn(&rq, &rs);
         }
+        g_carry_len = 0;   /* the operation either consumed it or it is junk */
 
         if (r == TP_OK) r = send_response(&rq, &rs);
 

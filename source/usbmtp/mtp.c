@@ -1020,6 +1020,53 @@ static int op_get_partial_object64(const req_t *rq, resp_t *rs)
     return send_file(rq, rs, (uint64_t)rq->p[1] | (uint64_t)rq->p[2] << 32, rq->p[3], true);
 }
 
+/* ---- recoverable deletes --------------------------------------------------
+ * Windows Explorer removes the destination before it writes the replacement.
+ * If that write then fails, the file is gone. Keep every removed object in a
+ * trash folder for three days instead, so an interrupted overwrite is safe.
+ */
+#define TRASH_DIR   "sdmc:/allnrostore/trash"
+#define TRASH_DAYS  3
+
+static void trash_purge(void)
+{
+    DIR *d = opendir(TRASH_DIR);
+    if (!d) return;
+    const time_t now = time(NULL);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char p[OBJ_PATH_MAX];
+        snprintf(p, sizeof(p), "%s/%s", TRASH_DIR, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (now - st.st_mtime > (time_t)(TRASH_DAYS * 24 * 3600)) rm_rf(p);
+    }
+    closedir(d);
+}
+
+static bool trash_take(const char *path, const char *name)
+{
+    struct stat st;
+    if (stat(TRASH_DIR, &st) != 0 && mkdir(TRASH_DIR, 0777) != 0) return false;
+    trash_purge();
+
+    const time_t now = time(NULL);
+    char dest[OBJ_PATH_MAX];
+    bool moved = false;
+    for (int attempt = 0; attempt < 100 && !moved; attempt++) {
+        if (attempt == 0)
+            snprintf(dest, sizeof(dest), "%s/%ld-%s", TRASH_DIR, (long)now, name);
+        else
+            snprintf(dest, sizeof(dest), "%s/%ld-%d-%s", TRASH_DIR, (long)now, attempt, name);
+        if (access(dest, F_OK) == 0) continue;
+        moved = rename(path, dest) == 0;
+        if (!moved && errno == EEXIST) continue;
+        if (!moved) break; /* not the same volume / permission: caller falls back */
+    }
+    return moved;
+}
+
 static int op_delete_object(const req_t *rq, resp_t *rs)
 {
     char path[OBJ_PATH_MAX];
@@ -1031,7 +1078,10 @@ static int op_delete_object(const req_t *rq, resp_t *rs)
     char name[STATUS_LINE_LEN];
     snprintf(name, sizeof(name), "%s", o->name);
 
-    int rc = rm_rf(path);
+    /* Prefer a reversible move; fall back to a real delete only if rename
+     * is impossible (different volume, read-only medium). */
+    bool trashed = !o->is_dir ? trash_take(path, name) : false;
+    int rc = trashed ? 0 : rm_rf(path);
     struct stat st;
     bool gone = stat(path, &st) != 0;
     if (gone) {
@@ -1042,7 +1092,10 @@ static int op_delete_object(const req_t *rq, resp_t *rs)
         if (objdb_list(h, &tmp) >= 0) free(tmp);
     }
 
-    if (rc == 0 && gone) { status_log("Deleted %s", name); rs->code = RC_OK; }
+    if (rc == 0 && gone) {
+        status_log(trashed ? "Deleted %s (kept in trash)" : "Deleted %s", name);
+        rs->code = RC_OK;
+    }
     else                 { status_log("!! delete %s failed", name); rs->code = gone ? RC_OK : RC_PartialDeletion; }
     return TP_OK;
 }
@@ -1293,6 +1346,10 @@ static int op_send_object(const req_t *rq, resp_t *rs)
                (unsigned long long)(hint == LEN_UNKNOWN ? 0 : hint), slot,
                (unsigned long long)open_ms);
 
+    if (hint != LEN_UNKNOWN && hint >= (4ull << 30))
+        status_log("!! %s is %.2f GiB: Windows aborts MTP copies above 4 GiB; "
+                   "use the Wi-Fi page (7777) for this file",
+                   name, (double)hint / 1073741824.0);
     status_xfer_begin(DIR_TO_SWITCH, name, hint);
     uint64_t t_xfer = status_now_ms();
     rx_result_t res;

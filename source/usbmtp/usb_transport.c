@@ -50,6 +50,7 @@ static u32 g_mps = 512;
 static u32 g_logged_speed = 0xFFFFFFFFu;
 static Result g_last_rc;
 static const char *g_fail_step = "";
+static const char *g_io_step = "";   /* which transport call is in flight */
 static volatile int *g_stop;
 static char g_serial[32] = "ALLNROSTORE001";
 
@@ -895,13 +896,14 @@ void tp_abort(void)
 
 static int post(UsbDsEndpoint *ep, const void *buf, uint32_t size, u32 *urb, bool *posted)
 {
-    if (!g_up || !ep || !tp_is_configured()) return TP_DISCONNECTED;
+    if (!g_up || !ep || !tp_is_configured()) { g_fail_step = g_io_step; return TP_DISCONNECTED; }
     /* usb:ds DMA needs page-aligned buffers. A zero-length status stage still
      * needs a valid pointer, so use the scratch page (same as Kai-MTP). */
     void *ptr = (size == 0 && !buf) ? (void *)g_zlp_buf : (void *)buf;
     Result rc = usbDsEndpoint_PostBufferAsync(ep, ptr, size, urb);
     if (R_FAILED(rc)) {
         g_last_rc = rc;
+        g_fail_step = g_io_step;
         return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED;
     }
     *posted = true;
@@ -921,7 +923,11 @@ static int complete(UsbDsEndpoint *ep, u32 urb, bool *posted, uint32_t *transfer
             if (R_SUCCEEDED(rc)) rc = usbDsParseReportData(&rep, urb, NULL, &got);
             if (rc == MAKERESULT(Module_Libnx, LibnxError_NotFound)) continue; /* stale URB */
             *posted = false;
-            if (R_FAILED(rc)) { g_last_rc = rc; return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED; }
+            if (R_FAILED(rc)) {
+                g_last_rc = rc;
+                g_fail_step = g_io_step;
+                return tp_is_configured() ? TP_ERROR : TP_DISCONNECTED;
+            }
             *transferred = got;
             return TP_OK;
         }
@@ -929,11 +935,15 @@ static int complete(UsbDsEndpoint *ep, u32 urb, bool *posted, uint32_t *transfer
         int why = stopping() ? TP_STOPPED
                 : !tp_is_configured() ? TP_DISCONNECTED
                 : (timeout_ms && waited >= limit) ? TP_TIMEOUT : TP_OK;
-        if (why != TP_OK) { cancel_ep(ep, posted); return why; }
+        if (why != TP_OK) {
+            g_fail_step = g_io_step;
+            cancel_ep(ep, posted);
+            return why;
+        }
     }
 }
 
-int tp_read_begin(void *buf, uint32_t size)        { return post(g_ep_out, buf, size, &g_rd_urb, &g_rd_posted); }
-int tp_write_begin(const void *buf, uint32_t size) { return post(g_ep_in,  buf, size, &g_wr_urb, &g_wr_posted); }
-int tp_read_end(uint32_t *n, uint32_t timeout_ms)  { return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
-int tp_write_end(uint32_t *n, uint32_t timeout_ms) { return complete(g_ep_in,  g_wr_urb, &g_wr_posted, n, timeout_ms); }
+int tp_read_begin(void *buf, uint32_t size)        { g_io_step = "read_begin"; return post(g_ep_out, buf, size, &g_rd_urb, &g_rd_posted); }
+int tp_write_begin(const void *buf, uint32_t size) { g_io_step = "write_begin"; return post(g_ep_in,  buf, size, &g_wr_urb, &g_wr_posted); }
+int tp_read_end(uint32_t *n, uint32_t timeout_ms)  { g_io_step = "read_end"; return complete(g_ep_out, g_rd_urb, &g_rd_posted, n, timeout_ms); }
+int tp_write_end(uint32_t *n, uint32_t timeout_ms) { g_io_step = "write_end"; return complete(g_ep_in,  g_wr_urb, &g_wr_posted, n, timeout_ms); }

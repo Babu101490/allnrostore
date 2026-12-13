@@ -470,6 +470,10 @@ typedef int (*sink_fn)(void *ctx, const uint8_t *data, uint32_t n);
 
 typedef struct {
     uint64_t got;        /* payload bytes received             */
+    uint64_t expected;   /* phase length once the header is in */
+    uint32_t last_n;     /* bytes in the last completed read   */
+    uint32_t last_post;  /* size that read was posted with     */
+    uint32_t posts;      /* completed reads                    */
     bool     complete;   /* got == length announced by header   */
     bool     sink_failed;
 } rx_result_t;
@@ -493,16 +497,35 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
     int cur = 0, r;
 
     memset(res, 0, sizeof(*res));
+    res->expected = LEN_UNKNOWN;
+
+    /* Progress instrumentation: the console log is the only view we have into
+     * a stalled >4 GiB copy from a PC, so report rate and where the time goes. */
+    uint64_t t0 = status_now_ms(), t_sink = 0, next_report = 256ull << 20;
+    bool hdr_logged = false;
 
     /* First read: exact size if we know it; otherwise one packet, which is
      * enough to learn the length without risking an over-read. */
     uint32_t post = (hint != LEN_UNKNOWN && hint + 12 < g_buf_sz) ? round_up((uint32_t)hint + 12, mps)
                   : (hint != LEN_UNKNOWN ? g_buf_sz : mps);
-    if ((r = tp_read_begin(g_buf[cur], post))) return r;
+    if ((r = tp_read_begin(g_buf[cur], post))) {
+        if (track) status_log("!! rx: post %u failed r=%d (before any data)", post, r);
+        return r;
+    }
 
     for (;;) {
         uint32_t n;
-        if ((r = tp_read_end(&n, XFER_TIMEOUT_MS))) return r;
+        if ((r = tp_read_end(&n, XFER_TIMEOUT_MS))) {
+            if (track) {
+                status_log("!! rx: read failed r=%d after %llu MiB (%u posts, last %u/%u)",
+                           r, (unsigned long long)(res->got >> 20),
+                           (unsigned)res->posts, (unsigned)res->last_n, (unsigned)post);
+            }
+            return r;
+        }
+        res->last_n = n;
+        res->last_post = post;
+        res->posts++;
         const bool short_pkt = n < post;
         uint8_t *b = g_buf[cur];
         uint32_t pos = 0;
@@ -510,7 +533,10 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
 
         if (hdr_have < 12) {
             if (n == 0 && hdr_have == 0) {           /* stray ZLP: ignore */
-                if ((r = tp_read_begin(b, post))) return r;
+                if ((r = tp_read_begin(b, post))) {
+                    if (track) status_log("!! rx: re-post after ZLP failed r=%d", r);
+                    return r;
+                }
                 continue;
             }
             uint32_t take = 12 - hdr_have < n ? 12 - hdr_have : n;
@@ -527,7 +553,17 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
                     /* >4 GiB transfer announced with exact 64-bit size via SendObjectPropList. */
                     expected = hint;
                 }
+                res->expected = expected;
                 header_only = (pos == n);
+                if (track && !hdr_logged) {
+                    hdr_logged = true;
+                    if (len == 0xFFFFFFFFu)
+                        status_log("rx: data phase open-ended (>4 GiB), hint=%s, first read %u",
+                                   hint == LEN_UNKNOWN ? "unknown" : "known", (unsigned)n);
+                    else
+                        status_log("rx: data phase %u bytes in the header, first read %u",
+                                   (unsigned)len, (unsigned)n);
+                }
             }
         }
 
@@ -548,14 +584,31 @@ static int rx_stream(uint64_t hint, sink_fn sink, void *ctx, rx_result_t *res, b
                 uint64_t rem = expected - (res->got + pay);
                 if (rem < next) next = round_up((uint32_t)rem, mps);
             }
-            if ((r = tp_read_begin(g_buf[cur ^ 1], next))) return r;
+            if ((r = tp_read_begin(g_buf[cur ^ 1], next))) {
+                if (track) status_log("!! rx: post %u failed r=%d after %llu MiB", next, r,
+                                      (unsigned long long)(res->got >> 20));
+                return r;
+            }
             post = next;
         }
 
-        if (pay && sink && !res->sink_failed && sink(ctx, b + pos, pay) < 0)
-            res->sink_failed = true;
+        if (pay && sink && !res->sink_failed) {
+            uint64_t s0 = status_now_ms();
+            if (sink(ctx, b + pos, pay) < 0) res->sink_failed = true;
+            t_sink += status_now_ms() - s0;
+        }
         res->got += pay;
-        if (track) status_xfer_progress(res->got);
+        if (track) {
+            status_xfer_progress(res->got);
+            if (res->got >= next_report) {
+                uint64_t dt = status_now_ms() - t0;
+                status_log("rx: %llu MiB, %llu ms elapsed, %llu ms in SD, %llu MiB/s",
+                           (unsigned long long)(res->got >> 20), (unsigned long long)dt,
+                           (unsigned long long)t_sink,
+                           dt ? (unsigned long long)((res->got >> 20) * 1000 / dt) : 0ull);
+                while (next_report <= res->got) next_report += 256ull << 20;
+            }
+        }
 
         if (done) {
             res->complete = (hdr_have == 12) && (expected == LEN_UNKNOWN || res->got == expected);
@@ -1202,10 +1255,17 @@ static int op_send_object(const req_t *rq, resp_t *rs)
 
     /* Uses shared_file's native Switch 2 FsFile backend (instant pre-allocation
      * at final size + direct offset writes -> ~120 MiB/s SD writes!). */
+    uint64_t open_t0 = status_now_ms();
     int slot = sf_open(path, hint, false, NULL);
+    uint64_t open_ms = status_now_ms() - open_t0;
     mtp_sfsink_t f = { slot, 0, 0, 0 };
 
+    status_log("<- PC   %s: %s bytes, slot %d, open %llu ms", name,
+               hint == LEN_UNKNOWN ? "unknown" : "declared", slot,
+               (unsigned long long)open_ms);
+
     status_xfer_begin(DIR_TO_SWITCH, name, hint);
+    uint64_t t_xfer = status_now_ms();
     rx_result_t res;
     int r = rx_stream(hint, (slot >= 0) ? mtp_sf_sink : NULL, &f, &res, true);
 
@@ -1234,10 +1294,23 @@ static int op_send_object(const req_t *rq, resp_t *rs)
             status_log("!! SD   %s: transfer incomplete", name);
             rs->code = RC_IncompleteTransfer;
         }
+        /* Why it stopped: transport result, byte counts, and the read shape of
+         * the last completed URB (a short read mid-phase means the host gave
+         * up on us; a failed post means usb:ds refused the buffer). */
+        status_log("!! rx   r=%d got=%llu expected=%llu complete=%d sink_err=%d posts=%u last=%u/%u",
+                   r, (unsigned long long)res.got, (unsigned long long)res.expected,
+                   (int)res.complete, f.err, (unsigned)res.posts,
+                   (unsigned)res.last_n, (unsigned)res.last_post);
+#ifdef __SWITCH__
+        status_log("!! usb  step=%s rc=0x%08X",
+                   tp_last_step()[0] ? tp_last_step() : "-",
+                   (unsigned)tp_last_result());
+#endif
         return r;
     }
     fmt_size(res.got, sz, sizeof(sz));
-    status_log("<- PC   %s (%s)", name, sz);
+    status_log("<- PC   %s (%s, %llu ms)", name, sz,
+               (unsigned long long)(status_now_ms() - t_xfer));
     rs->code = RC_OK;
     return TP_OK;
 }
@@ -2089,7 +2162,12 @@ void mtp_run(void)
             /* Stalled or garbled phase: the host has most likely cancelled.
              * Flush our side and wait for its next command. */
             tp_abort();
-            status_log("Transfer aborted by host (resync)");
+            status_log("Transfer aborted by host (resync) r=%d", r);
+#ifdef __SWITCH__
+            status_log("!! usb  step=%s rc=0x%08X",
+                       tp_last_step()[0] ? tp_last_step() : "-",
+                       (unsigned)tp_last_result());
+#endif
             if (g_session_open) status_set_state(ST_SESSION);
         }
     }

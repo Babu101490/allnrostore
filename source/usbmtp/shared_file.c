@@ -85,9 +85,13 @@ static void fs_close_slot(sf_slot_t *s, bool abort_unlink)
 {
     if (!s->use_fs) return;
     if (!abort_unlink && !s->read_only) {
-        if ((int64_t)s->max_written != s->alloc_size)
-            fsFileSetSize(&s->fs_file, (s64)s->max_written);
-        fsFileFlush(&s->fs_file);
+        if ((int64_t)s->max_written != s->alloc_size) {
+            Result rc = fsFileSetSize(&s->fs_file, (s64)s->max_written);
+            if (R_FAILED(rc)) status_log("!! sd resize %llu failed rc=0x%08X",
+                                         (unsigned long long)s->max_written, (unsigned)rc);
+        }
+        Result rc = fsFileFlush(&s->fs_file);
+        if (R_FAILED(rc)) status_log("!! sd flush failed rc=0x%08X", (unsigned)rc);
     }
     fsFileClose(&s->fs_file);
     if (abort_unlink && !s->read_only && s->fs_path[0]) {
@@ -196,6 +200,8 @@ int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t 
                 use_fs = true;
             } else {
                 fsFsDeleteFile(fs, fs_path);
+                status_log("!! sf_open %s: create %lld B failed rc=0x%08X",
+                           path, (long long)alloc_sz, (unsigned)rc);
                 sfm_unlock(&g_pool_lock);
                 return -1;
             }
@@ -206,6 +212,7 @@ int sf_open(const char *path, uint64_t expected_total, bool read_only, uint64_t 
     {
         fd = read_only ? open(path, O_RDONLY) : open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
         if (fd < 0) {
+            status_log("!! sf_open %s: open failed errno=%d", path, errno);
             sfm_unlock(&g_pool_lock);
             return -1;
         }
@@ -258,6 +265,8 @@ int sf_write_at(int slot, uint64_t offset, const uint8_t *data, uint32_t len)
         if (len > 0) {
             Result rc = fsFileWrite(&s->fs_file, (s64)offset, data, len, FsWriteOption_None);
             if (R_FAILED(rc)) {
+                status_log("!! sd write off=%llu len=%u rc=0x%08X", (unsigned long long)offset,
+                           (unsigned)len, (unsigned)rc);
                 sfm_unlock(&s->io_lock);
                 return map_fs_err(rc, offset + len);
             }

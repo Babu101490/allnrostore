@@ -62,9 +62,9 @@ static bool g_generic_mode; /* libnx wrapper path (the 4.4.22 known-good one) */
 static bool g_was_configured;
 static uint64_t g_detached_since_ms;
 static bool g_any_configured;   /* the host configured us at least once */
-static uint64_t g_init_ms;      /* when the current usb:ds session started */
 static bool g_prefer_generic;   /* the libnx form is the one that enumerates here */
 static bool g_fallback_tried;   /* this session already fell back once */
+static uint64_t g_attached_since_ms; /* host attached but not configured since */
 
 void tp_set_stop_flag(volatile int *flag) { g_stop = flag; }
 
@@ -483,7 +483,6 @@ static int open_plan(usb_plan_t *p, bool quiet)
     int r = setup_device(p, quiet);
     if (r == TP_OK) {
         g_up = true;
-        g_init_ms = status_now_ms();
         return TP_OK;
     }
     release_objects();
@@ -497,7 +496,6 @@ static int open_generic(void)
     int r = setup_device_generic(true);
     if (r == TP_OK) {
         g_up = true;
-        g_init_ms = status_now_ms();
         return TP_OK;
     }
     release_objects();
@@ -749,7 +747,6 @@ void tp_exit(void)
     g_was_configured = false;
     g_detached_since_ms = 0;
     g_any_configured = false;
-    g_init_ms = 0;
 }
 
 int tp_is_configured(void)
@@ -786,22 +783,24 @@ int tp_wait_configured(uint32_t timeout_ms)
             return TP_OK;
         }
 
-        /* The session opened but the host never configured us - Windows gave
-         * up on the descriptor set (the "Code 10" symptom). Once per session,
-         * after 12 s, rebuild as the libnx form, which is the path 4.4.22
-         * proved working on this console. */
-        if (!g_any_configured && !g_fallback_tried && g_up &&
-            status_now_ms() - g_init_ms >= 12000) {
+        /* The console says a host is attached but it never configured us:
+         * Windows rejected the descriptor set (the "Code 10" symptom). Once
+         * per session, after 6 s attached, rebuild as the libnx form - the
+         * path 4.4.22 proved working on this console. A console with no cable
+         * never trips this, and a normal enumeration configures within ms. */
+        if (R_SUCCEEDED(rc) && st == UsbState_Attached) {
+            if (!g_attached_since_ms) g_attached_since_ms = status_now_ms();
+        } else {
+            g_attached_since_ms = 0;
+        }
+        if (!g_any_configured && !g_fallback_tried && g_up && g_attached_since_ms &&
+            status_now_ms() - g_attached_since_ms >= 6000) {
             g_fallback_tried = true;
-            status_log("USB: host did not configure usb after 12 s, retrying as libnx form");
+            status_log("USB: host attached but never configured usb, retrying as libnx form");
             tp_exit();
-            if (open_generic() == TP_OK) {
-                g_prefer_generic = true;
-                status_log("USB: libnx transport ready (fallback)");
-                continue;
-            }
-            rc_short_log("USB libnx fallback", g_fail_step, g_last_rc);
-            return TP_ERROR;
+            g_prefer_generic = true; /* tp_init() starts with the libnx form */
+            if (tp_init() != TP_OK) return TP_ERROR;
+            continue;
         }
 
         /* A cable pull leaves us: re-register usb:ds after it stayed

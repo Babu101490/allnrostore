@@ -1917,6 +1917,14 @@ static void icon_cache_put(const HbPackage* package, u32* pixels,
         free(pixels);
         return;
     }
+    /* Scale outside the lock so the draw thread never waits on resize work. */
+    u32* scaled = scale_icon(pixels, width, height);
+    if (scaled) {
+        free(pixels);
+        pixels = scaled;
+        width = CARD_ICON_SIZE;
+        height = CARD_ICON_SIZE;
+    }
     mutexLock(&g_icon_lock);
     for (int i = 0; i < g_icon_count; i++) {
         if (strcmp(g_icons[i].name, package->name) == 0) {
@@ -1929,13 +1937,6 @@ static void icon_cache_put(const HbPackage* package, u32* pixels,
         mutexUnlock(&g_icon_lock);
         free(pixels);
         return;
-    }
-    u32* scaled = scale_icon(pixels, width, height);
-    if (scaled) {
-        free(pixels);
-        pixels = scaled;
-        width = CARD_ICON_SIZE;
-        height = CARD_ICON_SIZE;
     }
     CachedIcon* slot = &g_icons[g_icon_count++];
     snprintf(slot->name, sizeof(slot->name), "%s", package->name);
@@ -2044,10 +2045,21 @@ static void icon_prepare_package(const HbPackage* package) {
     char path[512];
     snprintf(path, sizeof(path), ICON_DIR "/%s.img", package->name);
     if (access(path, F_OK) != 0) {
+        /* Download to a temp file first: an interrupted transfer must never
+         * leave a truncated .img that then fails to decode on every visit. */
+        char tmppath[512];
         char hash[65];
         char error[128];
-        if (http_download_cancel(icon_url, path, hash, error, sizeof(error),
+        snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
+        if (http_download_cancel(icon_url, tmppath, hash, error, sizeof(error),
                                  NULL, NULL, icon_prefetch_cancelled, NULL) != 0) {
+            remove(tmppath);
+            icon_cache_put(package, NULL, 0, 0);
+            return;
+        }
+        remove(path);
+        if (rename(tmppath, path) != 0) {
+            remove(tmppath);
             icon_cache_put(package, NULL, 0, 0);
             return;
         }
@@ -2056,6 +2068,8 @@ static void icon_prepare_package(const HbPackage* package) {
     int width = 0;
     int height = 0;
     if (ui_load_image(path, &pixels, &width, &height) != 0) {
+        /* Drop a corrupt cached image so the next attempt re-downloads it. */
+        remove(path);
         icon_cache_put(package, NULL, 0, 0);
         return;
     }

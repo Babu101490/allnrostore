@@ -233,7 +233,7 @@ static bool g_visible_dirty = true;
 static char (*g_marked)[64];
 static int g_marked_count;
 static int g_marked_capacity;
-enum { SORT_NAME = 0, SORT_AUTHOR, SORT_UPDATED, SORT_CATEGORY };
+enum { SORT_NAME = 0, SORT_AUTHOR, SORT_UPDATED, SORT_CATEGORY, SORT_DOWNLOADS };
 static int g_sort;
 static bool g_sort_reverse;
 static bool g_context_menu;
@@ -1674,6 +1674,9 @@ static int compare_packages(const void* left, const void* right) {
         const int b_category = package_category_index(b);
         if (a_category != b_category)
             result = a_category < b_category ? -1 : 1;
+    } else if (g_sort == SORT_DOWNLOADS) {
+        if (a->downloads != b->downloads)
+            result = a->downloads > b->downloads ? -1 : 1;
     } else {
         const unsigned long long a_time = package_timestamp(a, false);
         const unsigned long long b_time = package_timestamp(b, false);
@@ -1697,6 +1700,8 @@ static const char* sort_name(void) {
         return g_sort_reverse ? "Author Z-A" : "Author A-Z";
     if (g_sort == SORT_CATEGORY)
         return g_sort_reverse ? "Category Z-A" : "Category A-Z";
+    if (g_sort == SORT_DOWNLOADS)
+        return g_sort_reverse ? "Downloads low-high" : "Downloads high-low";
     return g_sort_reverse ? "Updated newest" : "Updated oldest";
 }
 
@@ -6552,7 +6557,7 @@ static void context_action(void) {
         case 3:
             if (g_sort_reverse) {
                 g_sort_reverse = false;
-                g_sort = (g_sort + 1) % 4;
+                g_sort = (g_sort + 1) % 5;
             } else {
                 g_sort_reverse = true;
             }
@@ -6910,7 +6915,7 @@ static void restore_nav_state(void) {
         g_category = g_settings.last_category;
     if (g_settings.last_filter >= FILTER_ALL && g_settings.last_filter <= FILTER_NOT_INSTALLED)
         g_filter = g_settings.last_filter;
-    if (g_settings.last_sort >= SORT_NAME && g_settings.last_sort <= SORT_CATEGORY)
+    if (g_settings.last_sort >= SORT_NAME && g_settings.last_sort <= SORT_DOWNLOADS)
         g_sort = g_settings.last_sort;
     g_sort_reverse = g_settings.last_sort_reverse;
     invalidate_visible();

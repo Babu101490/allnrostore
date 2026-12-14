@@ -6904,6 +6904,13 @@ static int fill_cache(const char* url, const char* cache, bool fetch,
     }
     if (!fetch && have_old)
         return 0;
+    if (!fetch) {
+        /* Never download on the UI thread (boot / plain refresh). A repo with
+         * no cache yet is fetched by the background catalog sync, which shows
+         * progress instead of freezing the "Starting..." screen. */
+        snprintf(err, err_size, "not downloaded yet; background sync will fetch it");
+        return -1;
+    }
     if (!g_network_ready)
         return have_old ? 0 : -1;
 
@@ -9086,6 +9093,7 @@ int main(int argc, char** argv) {
                 g_ignore_b = true;
                 g_repo_manager = false;
                 refresh_catalogs(false);
+                catalog_sync_request();
                 g_settings_screen = true;
                 g_setting_row = 0;
                 draw_settings(&ui);

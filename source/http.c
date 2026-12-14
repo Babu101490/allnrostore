@@ -206,26 +206,7 @@ static int connect_tcp(const char* host, int port, char* err, size_t err_size) {
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &socket_buffer, sizeof(socket_buffer));
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &socket_buffer, sizeof(socket_buffer));
         http_set_stage("Connecting: %s (%s)", host, last_ip);
-        const int flags = fcntl(fd, F_GETFL, 0);
-        const bool nonblocking = flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-        int rc = connect(fd, address->ai_addr, address->ai_addrlen);
-        if (rc != 0 && nonblocking && (errno == EINPROGRESS || errno == EAGAIN)) {
-            struct pollfd pfd = { .fd = fd, .events = POLLOUT };
-            const int ready = poll(&pfd, 1, HTTP_CONNECT_TIMEOUT_MS);
-            if (ready == 1) {
-                int so_error = 0;
-                socklen_t len = sizeof(so_error);
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_error, &len) == 0 && so_error == 0)
-                    rc = 0;
-                else
-                    errno = so_error ? so_error : ECONNREFUSED;
-            } else {
-                errno = ready == 0 ? ETIMEDOUT : errno;
-            }
-        }
-        if (rc == 0) {
-            if (nonblocking)
-                fcntl(fd, F_SETFL, flags);
+        if (connect(fd, address->ai_addr, address->ai_addrlen) == 0) {
             result = fd;
             break;
         }

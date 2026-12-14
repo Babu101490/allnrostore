@@ -1170,8 +1170,10 @@ static bool skip_scan_dir(const char* name) {
            strcasecmp(name, ".git") == 0;
 }
 
+#define NRO_SCAN_MAX_DEPTH 4
+
 static void scan_nros(const char* directory, int depth) {
-    if (depth > 8 || g_nro_count >= MAX_DISCOVERED_NROS)
+    if (depth > NRO_SCAN_MAX_DEPTH || g_nro_count >= MAX_DISCOVERED_NROS)
         return;
     DIR* dir = opendir(directory);
     if (!dir)
@@ -1182,16 +1184,30 @@ static void scan_nros(const char* directory, int depth) {
             break;
         if (skip_scan_dir(entry->d_name))
             continue;
+        /* Use the directory entry's type: an lstat() per file made this scan
+         * crawl on large SD trees (RetroArch assets, ROM folders). */
+        bool is_dir = entry->d_type == DT_DIR;
+        bool is_file = entry->d_type == DT_REG;
+        if (!is_dir && !is_file && entry->d_type != DT_UNKNOWN)
+            continue;
+        if (is_file && !ends_with_ci(entry->d_name, ".nro"))
+            continue;
+        if (is_dir && depth >= NRO_SCAN_MAX_DEPTH)
+            continue;
         char path[MAX_NRO_PATH];
         const int written = snprintf(path, sizeof(path), "%s/%s", directory, entry->d_name);
         if (written <= 0 || (size_t)written >= sizeof(path))
             continue;
-        struct stat status;
-        if (lstat(path, &status) != 0)
-            continue;
-        if (S_ISDIR(status.st_mode)) {
+        if (entry->d_type == DT_UNKNOWN) {
+            struct stat status;
+            if (lstat(path, &status) != 0)
+                continue;
+            is_dir = S_ISDIR(status.st_mode);
+            is_file = S_ISREG(status.st_mode);
+        }
+        if (is_dir) {
             scan_nros(path, depth + 1);
-        } else if (S_ISREG(status.st_mode) && ends_with_ci(path, ".nro")) {
+        } else if (is_file && ends_with_ci(path, ".nro")) {
             snprintf(g_nro_paths[g_nro_count], sizeof(g_nro_paths[g_nro_count]), "%s", path);
             g_nro_count++;
         }
@@ -1482,7 +1498,14 @@ static const char* package_category_name(const HbPackage* package) {
 }
 
 static bool package_matches_status(const HbPackage* package) {
+    /* "All" needs no install state; computing it here forced an SD-wide NRO
+     * scan on the UI thread while building the list (boot hang at 70%). */
+    if (g_filter != FILTER_UPDATES && g_filter != FILTER_INSTALLED &&
+        g_filter != FILTER_NOT_INSTALLED)
+        return true;
     const InstalledState* state = package_state(package);
+    if (!state)
+        return true;
     switch (g_filter) {
         case FILTER_UPDATES: return state->update;
         case FILTER_INSTALLED: return state->installed;

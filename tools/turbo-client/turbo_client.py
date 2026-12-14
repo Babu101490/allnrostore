@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 turbo_client.py — fast USB transfer for All NRO Store (Switch 2).
 
@@ -37,6 +37,12 @@ import time
 import usb.core
 import usb.util
 
+try:  # libusb-package ships libusb-1.0.dll; without it pyusb finds nothing on Windows
+    import libusb_package
+
+    _BACKEND = libusb_package.get_libusb1_backend()
+except Exception:  # pragma: no cover - falls back to a system libusb
+    _BACKEND = None
 # ---------------------------------------------------------------- MTP framing
 CMD, DATA, RESP = 1, 2, 3
 
@@ -217,7 +223,7 @@ class Mtp:
 
 
 def find_device(vid=None, pid=None, verbose=True):
-    devs = list(usb.core.find(find_all=True))
+    devs = list(usb.core.find(find_all=True, backend=_BACKEND))
     if verbose:
         print(f"USB devices: {len(devs)}")
     candidates = []
@@ -265,7 +271,7 @@ def find_device(vid=None, pid=None, verbose=True):
     return Mtp(d, intf, ep_out.bEndpointAddress, ep_in.bEndpointAddress, mps)
 
 
-def transfer(mtp, local, remote, chunk=8 << 20):
+def transfer(mtp, local, remote, chunk=16 << 20):
     size = os.path.getsize(local)
     print(f"push {local} -> {remote}  ({human(size)})")
     slot, _ = mtp.open_file(remote, size, read=False)
@@ -287,7 +293,7 @@ def transfer(mtp, local, remote, chunk=8 << 20):
     print(f"\n  done: {human(sent)} in {elapsed:.2f}s = {sent / 1048576.0 / elapsed:.1f} MiB/s")
 
 
-def pull(mtp, remote, local_dir, chunk=8 << 20):
+def pull(mtp, remote, local_dir, chunk=16 << 20):
     slot, size = mtp.open_file(remote, read=True)
     name = remote.replace("\\", "/").rsplit("/", 1)[-1] or "download.bin"
     dest = os.path.join(local_dir, name)
@@ -307,6 +313,7 @@ def pull(mtp, remote, local_dir, chunk=8 << 20):
             sys.stdout.write(f"\r  {human(got_total)} / {human(size)}   "
                              f"{got_total / 1048576.0 / elapsed:6.1f} MiB/s")
             sys.stdout.flush()
+    mtp.abort(slot)  # release the read handle on the console
     elapsed = max(time.time() - started, 1e-6)
     print(f"\n  done: {human(got_total)} in {elapsed:.2f}s = {got_total / 1048576.0 / elapsed:.1f} MiB/s")
 
@@ -315,7 +322,7 @@ def main():
     ap = argparse.ArgumentParser(description="Turbo USB client for All NRO Store")
     ap.add_argument("--vid", type=lambda s: int(s, 0), default=None)
     ap.add_argument("--pid", type=lambda s: int(s, 0), default=None)
-    ap.add_argument("--chunk", type=lambda s: int(s) << 20, default=8 << 20)
+    ap.add_argument("--chunk", type=lambda s: int(s) << 20, default=16 << 20)
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("devices")
     sub.add_parser("info")

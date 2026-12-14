@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Kai-MTP - MTP responder (portable C, no libnx dependency).
  * SPDX-License-Identifier: ISC
  *
@@ -147,7 +147,7 @@ enum {
 #else
 #define BUF_SZ_MAX      (1u << 20)
 #endif
-#define ALIGN_BLK       (64u << 10)  /* 64 KiB: aligns SD I/O to sectors/clusters */
+#define ALIGN_BLK       (1u << 20)   /* 1 MiB: fewer, larger fsFileWrite calls -> higher sustained MB/s */
 #define CMD_BUF_SZ      0x1000u
 #define XFER_TIMEOUT_MS 60000u
 #define DATASET_CAP     (16u << 20)

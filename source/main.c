@@ -2322,6 +2322,21 @@ static void draw_loading(Ui* ui, const char* message, int percent) {
     ui_end(ui);
 }
 
+/* Boot diagnostics: show each startup step on the loading screen and append it
+ * to sdmc:/allnrostore/boot.log (closed per line so it survives a hang). */
+static bool g_booting;
+static void boot_step(const char* message, int percent) {
+    FILE* file = fopen("sdmc:/allnrostore/boot.log", "a");
+    if (file) {
+        fprintf(file, "%llu ms  %3d%%  %s\n",
+                (unsigned long long)(armTicksToNs(armGetSystemTick()) / 1000000ULL),
+                percent, message);
+        fclose(file);
+    }
+    if (g_booting)
+        draw_loading(g_ui, message, percent);
+}
+
 static void draw_icon_loading(Ui* ui, int done, int total, const char* message) {
     ui_begin(ui);
     ui_fill_gradient(ui, 0, 0, UI_WIDTH, UI_HEIGHT, 0, COLOR_BACKGROUND, COLOR_BACKGROUND_ALT);
@@ -7031,9 +7046,11 @@ static void refresh_catalogs(bool fetch) {
     /* g_manifest.items may be reallocated only during this refresh. No UI/state
      * pointer may survive across it; g_visible and package_state use indices
      * or are rebuilt after loading. */
+    boot_step("Catalogs: stop icon loader", 42);
     icon_prefetch_shutdown();
     char error[256] = {0};
     int failures = 0;
+    boot_step("Catalogs: clear list", 44);
     hb_list_free(&g_manifest);
     g_manifest_error[0] = '\0';
     g_cache_corrupt = false;
@@ -7041,6 +7058,7 @@ static void refresh_catalogs(bool fetch) {
     path_mkdirs(REPO_CACHE_DIR);
     g_catalog_log = fopen(CACHE_DIR "/catalog.log", "w");
 
+    boot_step("Catalogs: test repo", 46);
     if (access(TEST_REPO_PATH, F_OK) == 0) {
         HbManifest* test = malloc(sizeof(*test));
         if (test && manifest_load(TEST_REPO_PATH, test, error, sizeof(error)) == 0) {
@@ -7071,6 +7089,11 @@ static void refresh_catalogs(bool fetch) {
             continue;
         char cache[640];
         repo_cache_path(g_repos.urls[i], cache, sizeof(cache));
+        {
+            char step[160];
+            snprintf(step, sizeof(step), "Catalogs: repo %d of %d", i + 1, g_repos.count);
+            boot_step(step, 50 + i);
+        }
         if (fill_cache(g_repos.urls[i], cache, fetch, error, sizeof(error),
                        &g_cache_corrupt) != 0) {
             if (g_catalog_log)
@@ -7079,9 +7102,11 @@ static void refresh_catalogs(bool fetch) {
             failures++;
             continue;
         }
+        boot_step("Catalogs: parse repo catalog", 56);
         load_catalog_file(cache, g_repos.urls[i], fetch, 0, &failures,
                           error, sizeof(error));
     }
+    boot_step("Catalogs: local packages.json", 60);
 
     /* SW2 Store: the GitHub catalog is authoritative. append_package() keeps
      * the first entry for a name, so remote entries are loaded before the
@@ -7098,11 +7123,14 @@ static void refresh_catalogs(bool fetch) {
         g_catalog_log = NULL;
     }
 
+    boot_step("Catalogs: allocate", 66);
     if (ensure_installed_capacity(g_manifest.count) != 0)
         snprintf(g_manifest_error, sizeof(g_manifest_error), "out of memory for installed state");
     else
         ensure_visible_capacity(g_manifest.count);
+    boot_step("Catalogs: clamp selection", 70);
     clamp_selection();
+    boot_step("Catalogs: status", 74);
 
     if (!g_manifest.count) {
         if (g_cache_corrupt)
@@ -7165,7 +7193,9 @@ static void restore_nav_state(void) {
         g_sort = g_settings.last_sort;
     g_sort_reverse = g_settings.last_sort_reverse;
     invalidate_visible();
+    boot_step("Restore view: build list", 84);
     rebuild_visible();
+    boot_step("Restore view: select", 88);
 
     int target = -1;
     if (g_settings.last_package[0]) {
@@ -8520,7 +8550,10 @@ int main(int argc, char** argv) {
     g_ui = &ui;
     mutexInit(&g_icon_lock);
     mutexInit(&g_icon_snapshot_lock);
+    g_booting = true;
+    remove("sdmc:/allnrostore/boot.log");
     draw_loading(&ui, "Starting...", 10);
+    boot_step("Starting: input", 12);
 
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     PadState pad;
@@ -8528,17 +8561,22 @@ int main(int argc, char** argv) {
     hidInitializeTouchScreen();
     g_pad = &pad;
 
+    boot_step("Starting: locate app", 14);
     self_nro_detect(argc, argv);
+    boot_step("Starting: migrate old folders", 16);
     migrate_brewstore_root();
     path_mkdirs(BREWSTORE_ROOT);
     path_mkdirs(CACHE_DIR);
     path_mkdirs(ICON_DIR);
     path_mkdirs(INSTALLED_DIR);
+    boot_step("Starting: installed paths", 18);
     rewrite_installed_paths();
+    boot_step("Starting: clean cache", 20);
     clean_stale_cache();
     path_mkdirs(REPO_CACHE_DIR);
     path_mkdirs(README_DIR);
     log_event("START SW2 Store %s", APP_VERSION);
+    boot_step("Starting: app icon", 22);
     ensure_app_icon_loaded();
 
     if (settings_load(SETTINGS_PATH, &g_settings, error, sizeof(error)) != 0)
@@ -8548,6 +8586,7 @@ int main(int argc, char** argv) {
     kCategoryColors[0] = COLOR_ACCENT;
     path_mkdirs(g_settings.default_install_path);
 
+    boot_step("Starting: repositories", 26);
     if (repos_load(REPOS_PATH, &g_repos, error, sizeof(error)) != 0) {
         snprintf(g_status, sizeof(g_status), "repos.json: %s", error);
     } else {
@@ -8559,22 +8598,28 @@ int main(int argc, char** argv) {
         }
     }
 
+    boot_step("Starting: network", 30);
     g_network_ready = http_global_init(error, sizeof(error)) == 0;
     if (!g_network_ready)
         snprintf(g_status, sizeof(g_status), "Network init failed: %s", error);
+    boot_step("Starting: network status", 34);
     nifmInitialize(NifmServiceType_User);
     http_set_proxy_prefix(g_settings.download_proxy);
 
     /* Wi-Fi (7777) and USB MTP both start by default and run together;
      * either service can be stopped from the Transfer panel. */
 
+    boot_step("Starting: keyboard", 38);
     hidInitializeKeyboard();
-    draw_loading(&ui, "Starting...", 40);
+    boot_step("Catalogs: begin", 40);
     refresh_catalogs(false);
+    boot_step("Starting: restore view", 80);
     restore_nav_state();
     g_sidebar_focus = false;
     g_sidebar_selected = SIDEBAR_NAV_ALL;
     /* Show store immediately; do heavy work in background. */
+    boot_step("Ready", 100);
+    g_booting = false;
     draw_loading(&ui, "Ready", 100);
     if (g_network_ready && g_manifest.count > 0)
         icon_prefetch_start(false);
